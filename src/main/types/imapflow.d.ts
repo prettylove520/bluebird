@@ -52,7 +52,7 @@ declare module 'imapflow' {
     constructor(options: ImapFlowOptions)
     usable: boolean
     capabilities: Map<string, unknown>
-    mailbox: false | { path: string; exists: number; uidNext?: number }
+    mailbox: false | { path: string; exists: number; uidNext?: number; uidValidity?: bigint | number }
     connect(): Promise<void>
     logout(): Promise<void>
     noop(): Promise<void>
@@ -72,7 +72,10 @@ declare module 'imapflow' {
     mailboxCreate(path: string | string[]): Promise<unknown>
     mailboxRename(path: string, newPath: string | string[]): Promise<unknown>
     mailboxDelete(path: string): Promise<unknown>
-    status(path: string, query: { messages?: boolean; unseen?: boolean }): Promise<{ messages?: number; unseen?: number }>
+    status(
+      path: string,
+      query: { messages?: boolean; unseen?: boolean; uidNext?: boolean; uidValidity?: boolean }
+    ): Promise<{ messages?: number; unseen?: number; uidNext?: number; uidValidity?: bigint | number }>
     messageCopy(range: string, destination: string, options?: { uid?: boolean }): Promise<unknown>
     messageDelete(range: string, options?: { uid?: boolean }): Promise<boolean>
     append(path: string, content: Buffer | string, flags?: string[], idate?: Date): Promise<unknown>

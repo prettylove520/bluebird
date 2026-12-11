@@ -39,7 +39,12 @@ export interface ProxySettings {
 
 export interface OAuthSettings {
   googleClientId: string
+  /** 仅在保存新密钥时由界面单向传入；主进程返回给界面时始终为空字符串 */
   googleClientSecret: string
+  /** 是否已在系统安全存储中保存 Google Client Secret */
+  hasGoogleClientSecret?: boolean
+  /** 已保存 Google Client Secret 的末四位（仅用于核对） */
+  googleClientSecretTail?: string
   microsoftClientId: string
 }
 
@@ -424,6 +429,8 @@ export interface MessageDetail {
   uid: number
   accountId: string
   folder: string
+  /** 取这封邮件时所在文件夹的 UIDVALIDITY；用于防止邮箱重建后命中旧缓存串信 */
+  uidValidity?: string
   subject: string
   from: Address[]
   to: Address[]
@@ -456,7 +463,7 @@ export interface MessageDetail {
 }
 
 /** 邮件详情的缓存格式版本 */
-export const DETAIL_VERSION = 3
+export const DETAIL_VERSION = 4
 
 export interface ComposeAttachment {
   /** 本地文件路径 */

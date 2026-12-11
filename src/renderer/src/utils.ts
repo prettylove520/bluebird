@@ -1,3 +1,4 @@
+import DOMPurify from 'dompurify'
 import type { AiMail } from '../../shared/ai'
 import type { Address, MessageDetail } from '../../shared/types'
 
@@ -91,7 +92,7 @@ export function textToHtml(text: string): string {
   // 网址到中文标点、全角字符为止（「见 https://a.com，谢谢」不能把「，谢谢」也算进去）；句末的标点也不算
   const linked = escaped.replace(/https?:\/\/[^\s<>"'\u3000-\u303f\uff00-\uffef]+/g, (m) => {
     const url = m.replace(/[.,;:!?)\]}]+$/, '')
-    return `<a href="${url}">${url}</a>${m.slice(url.length)}`
+    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>${m.slice(url.length)}`
   })
   return `<div class="fm-plain">${linked}</div>`
 }
@@ -116,16 +117,188 @@ img,video,picture,svg,[background],[style*="background-image"],[style*="backgrou
 :is(img,video,picture,svg,[background],[style*="background-image"],[style*="background:url"]) :is(img,video,picture,svg,[background],[style*="background-image"],[style*="background:url"]){filter:none;}
 `
 
-/** 去掉邮件 HTML 里会自动跳转或执行的东西（iframe 本身已禁用脚本，这里再加一层保险） */
-/**
- * HTML 邮件里经常把网址直接写成文字（验证邮件、通知邮件尤其多），没有做成链接，点不了。
- * 把正文里不在链接、脚本、样式里的网址补成可点的链接。用 template 解析：内容是惰性的，不会加载图片、不会执行脚本。
- */
-function linkifyHtml(html: string): string {
-  if (!/https?:\/\//i.test(html)) return html
-  const tpl = document.createElement('template')
-  tpl.innerHTML = html
-  const walker = document.createTreeWalker(tpl.content, NodeFilter.SHOW_TEXT)
+// ---------- HTML / CSS 白名单净化 ----------
+
+const COMMON_FORBID_TAGS = [
+  'script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet',
+  'form', 'input', 'button', 'select', 'textarea', 'link', 'meta', 'base',
+  'svg', 'math', 'noscript', 'audio', 'video', 'source', 'track', 'canvas',
+  'dialog', 'portal', 'template', 'title', 'head', 'html', 'body'
+]
+
+const COMMON_FORBID_ATTR = [
+  'ping', 'srcset', 'srcdoc', 'formaction', 'autofocus', 'autoplay',
+  'popover', 'popovertarget', 'popovertargetaction', 'contenteditable',
+  'accesskey', 'tabindex', 'xmlns', 'xlink:href', 'is'
+]
+
+// 编辑器直接位于主窗口 DOM，仅放行纯排版内联 CSS 属性（严禁 position / z-index / background-image / url()）
+const SAFE_EDITOR_STYLE_PROPS = new Set([
+  'color', 'background-color', 'font-family', 'font-size', 'font-weight', 'font-style',
+  'text-decoration', 'text-decoration-line', 'text-decoration-color', 'text-align',
+  'vertical-align', 'line-height', 'letter-spacing', 'white-space', 'word-break',
+  'overflow-wrap', 'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
+  'padding', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
+  'border', 'border-top', 'border-right', 'border-bottom', 'border-left',
+  'border-color', 'border-width', 'border-style', 'border-collapse', 'border-spacing',
+  'width', 'max-width', 'height', 'list-style-type'
+])
+
+/** 剥离 CSS 注释并还原 CSS 转义序列，防止 \75rl() / position/*x*\/:fixed 绕过检测 */
+function decodeCss(css: string): string {
+  let out = css
+  let prev = ''
+  while (out !== prev) {
+    prev = out
+    out = out.replace(/\/\*[\s\S]*?\*\//g, '')
+  }
+  return out
+    .replace(/\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?/g, (_m, hex: string) => {
+      const cp = parseInt(hex, 16)
+      if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return '\ufffd'
+      try {
+        return String.fromCodePoint(cp)
+      } catch {
+        return '\ufffd'
+      }
+    })
+    .replace(/\\([^\n\r\f0-9a-fA-F])/g, '$1')
+}
+
+/** 链接类属性只放行白名单协议，其余一律去掉 */
+function urlAllowed(name: string, value: string, allowRemote: boolean): boolean {
+  const v = value.replace(/[\u0000-\u0020]+/g, '').toLowerCase()
+  if (!v) return false
+  if (name === 'href') return /^(https?:\/\/|mailto:|tel:|#)/.test(v)
+  // 图片：内嵌位图随时可以（不放行 data:image/svg+xml）；远程的只有用户点过「显示图片」才留
+  if (/^(data:image\/(png|x-png|jpe?g|pjpeg|gif|webp|bmp);|cid:)/.test(v)) return true
+  return allowRemote && /^https?:\/\//.test(v)
+}
+
+function isAllowedCssUrl(raw: string, allowRemote: boolean): boolean {
+  const cleaned = raw.trim().replace(/^["']|["']$/g, '')
+  return urlAllowed('src', cleaned, allowRemote)
+}
+
+function cssUrlsSafe(decodedValue: string, allowRemote: boolean): boolean {
+  const hasImageSet = /(?:-[a-z0-9-]+-)?image-set\s*\(/i.test(decodedValue)
+  // image-set() 可能用裸字符串写远程地址，未允许远程图片时直接禁用
+  if (hasImageSet && !allowRemote) return false
+  const urls = decodedValue.matchAll(/url\s*\(([^)]*)\)/gi)
+  for (const m of urls) {
+    if (!isAllowedCssUrl(m[1] || '', allowRemote)) return false
+  }
+  if (hasImageSet) {
+    // 先剔除合法的 type("image/png") 参数，避免把 MIME 类型里的斜杠误判为地址
+    const withoutType = decodedValue.replace(/\btype\s*\(\s*["'][^"']*["']\s*\)/gi, '')
+    const quoted = withoutType.matchAll(/["']([^"']+)["']/g)
+    for (const m of quoted) {
+      const candidate = m[1] || ''
+      if (/[/:.]/.test(candidate) && !isAllowedCssUrl(candidate, allowRemote)) return false
+    }
+  }
+  return true
+}
+
+/** 按括号深度完整匹配并清洗 (?:-\w+-)?image-set(...)，防止内嵌 url() 括号导致截断绕过 */
+function sanitizeImageSets(css: string, allowRemote: boolean): string {
+  const headRe = /(?:-[a-z0-9-]+-)?image-set\s*\(/gi
+  let out = ''
+  let cursor = 0
+  let match: RegExpExecArray | null
+  while ((match = headRe.exec(css)) !== null) {
+    const start = match.index
+    if (start < cursor) continue
+    out += css.slice(cursor, start)
+    let i = headRe.lastIndex
+    let depth = 1
+    let quote = ''
+    while (i < css.length && depth > 0) {
+      const ch = css[i]
+      if (quote) {
+        if (ch === '\\') i += 2
+        else {
+          if (ch === quote) quote = ''
+          i++
+        }
+        continue
+      }
+      if (ch === '"' || ch === "'") quote = ch
+      else if (ch === '(') depth++
+      else if (ch === ')') depth--
+      i++
+    }
+    const segment = css.slice(start, i)
+    if (depth === 0 && allowRemote && cssUrlsSafe(segment, true)) out += segment
+    else out += 'none'
+    cursor = i
+    headRe.lastIndex = i
+  }
+  return out + css.slice(cursor)
+}
+
+/** 清洗沙箱 iframe 邮件内的 <style> 块：定点循环防二次拼接逃逸、全量转义 <、校全 url/image-set 与定位 */
+function sanitizeStyleSheet(css: string, allowRemote: boolean): string {
+  let out = css
+  for (let round = 0; round < 8; round++) {
+    const prev = out
+    out = decodeCss(out)
+      .replace(/<\/style/gi, '')
+      .replace(/@(import|charset|namespace)\b(?:"[^"]*"|'[^']*'|[^;{}])*(?:;|$)/gi, '')
+      .replace(/expression\s*\([^)]*\)/gi, 'none')
+      .replace(/(?:behavior|-moz-binding)\s*:[^;{}]*(?:;|$|(?=\}))/gi, '')
+      .replace(/position\s*:\s*(fixed|sticky)\b/gi, 'position:static')
+      .replace(/url\s*\(([^)]*)\)/gi, (full, inner: string) => (isAllowedCssUrl(inner || '', allowRemote) ? full : 'none'))
+    out = sanitizeImageSets(out, allowRemote)
+    if (out === prev) break
+  }
+  // 兜底：彻底阻断任何畸形/未闭合引号拼出的 @import 与裸 `<`（杜绝 </style> 闭合逃逸）
+  return out
+    .replace(/@(import|charset|namespace)\b/gi, '@blocked-$1')
+    .replace(/\bexpression\s*\(/gi, 'none(')
+    .replace(/</g, '\\3c ')
+}
+
+/** 通过浏览器原生 CSSStyleDeclaration 解析结果清洗内联 style，彻底免疫注释/十六进制转义绕过 */
+function sanitizeInlineStyle(el: HTMLElement, allowRemote: boolean, forEditor: boolean): void {
+  if (!el.hasAttribute('style')) return
+  const style = el.style
+  if (forEditor) {
+    const kept: [string, string, string][] = []
+    for (let i = 0; i < style.length; i++) {
+      const prop = style[i].toLowerCase()
+      if (!SAFE_EDITOR_STYLE_PROPS.has(prop)) continue
+      const val = style.getPropertyValue(prop)
+      const dec = decodeCss(val)
+      if (!dec || /url\s*\(|(?:-[a-z0-9-]+-)?image-set\s*\(|expression\s*\(|@import|behavior\s*:/i.test(dec)) continue
+      kept.push([prop, val, style.getPropertyPriority(prop)])
+    }
+    el.removeAttribute('style')
+    for (const [prop, val, prio] of kept) el.style.setProperty(prop, val, prio)
+    return
+  }
+  const toRemove: string[] = []
+  for (let i = 0; i < style.length; i++) {
+    const prop = style[i].toLowerCase()
+    const val = style.getPropertyValue(prop)
+    const dec = decodeCss(val)
+    if (
+      prop === 'behavior' ||
+      prop === '-moz-binding' ||
+      (prop === 'position' && /^(fixed|sticky)$/i.test(dec.trim())) ||
+      /expression\s*\(|@import|behavior\s*:/i.test(dec) ||
+      (/url\s*\(|(?:-[a-z0-9-]+-)?image-set\s*\(/i.test(dec) && !cssUrlsSafe(dec, allowRemote))
+    ) {
+      toRemove.push(prop)
+    }
+  }
+  for (const prop of toRemove) style.removeProperty(prop)
+  if (!style.length) el.removeAttribute('style')
+}
+
+/** 把文本节点里不在链接或样式内的裸网址补成可点击的安全链接 */
+function linkifyFragment(root: DocumentFragment): void {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
   const hits: Text[] = []
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
     const t = n as Text
@@ -133,7 +306,7 @@ function linkifyHtml(html: string): string {
     if (t.parentElement?.closest('a,script,style,textarea,title')) continue
     hits.push(t)
   }
-  if (!hits.length) return html
+  if (!hits.length) return
   const re = /https?:\/\/[^\s<>"'\u3000-\u303f\uff00-\uffef]+/g
   for (const t of hits) {
     const frag = document.createDocumentFragment()
@@ -146,6 +319,8 @@ function linkifyHtml(html: string): string {
       if (at > last) frag.append(t.data.slice(last, at))
       const a = document.createElement('a')
       a.href = url
+      a.target = '_blank'
+      a.rel = 'noopener noreferrer'
       a.textContent = url
       frag.append(a)
       last = at + url.length
@@ -154,18 +329,51 @@ function linkifyHtml(html: string): string {
     if (last < t.data.length) frag.append(t.data.slice(last))
     t.replaceWith(frag)
   }
-  return tpl.innerHTML
 }
 
-function stripDangerous(html: string): string {
-  return linkifyHtml(stripDangerousRaw(html))
-}
+/** 净化邮件正文 HTML（供沙箱 iframe 阅读与打印使用）：DOMPurify 白名单 + 样式/属性逐项复检 + 裸链接补全 */
+function sanitizeEmailHtml(html: string, allowRemote: boolean): string {
+  const frag = DOMPurify.sanitize(html, {
+    USE_PROFILES: { html: true },
+    FORCE_BODY: true,
+    ADD_TAGS: ['style'],
+    FORBID_TAGS: COMMON_FORBID_TAGS,
+    FORBID_ATTR: COMMON_FORBID_ATTR,
+    ALLOW_DATA_ATTR: false,
+    RETURN_DOM_FRAGMENT: true
+  }) as unknown as DocumentFragment
 
-function stripDangerousRaw(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script\s*>/gi, '')
-    .replace(/<meta[^>]+http-equiv\s*=\s*["']?refresh[^>]*>/gi, '')
-    .replace(/<base[^>]*>/gi, '')
+  frag.querySelectorAll('style').forEach((styleEl) => {
+    const cleaned = sanitizeStyleSheet(styleEl.textContent || '', allowRemote)
+    if (cleaned.trim()) styleEl.textContent = cleaned
+    else styleEl.remove()
+  })
+
+  frag.querySelectorAll('*').forEach((node) => {
+    const el = node as HTMLElement
+    if (el.tagName === 'STYLE') return
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase()
+      if (name === 'href' || name === 'src' || name === 'background' || name === 'poster') {
+        if (!urlAllowed(name, attr.value, allowRemote)) el.removeAttribute(attr.name)
+      }
+    }
+    sanitizeInlineStyle(el, allowRemote, false)
+    if (el.tagName === 'A') {
+      const href = (el.getAttribute('href') || '').trim()
+      if (href && !href.startsWith('#')) {
+        el.setAttribute('target', '_blank')
+        el.setAttribute('rel', 'noopener noreferrer')
+      } else {
+        el.removeAttribute('target')
+      }
+    }
+  })
+
+  linkifyFragment(frag)
+  const box = document.createElement('div')
+  box.appendChild(frag)
+  return box.innerHTML
 }
 
 /** 生成放进沙箱 iframe 的完整页面；默认不加载远程图片，防止追踪 */
@@ -173,16 +381,17 @@ export function buildEmailDocument(detail: MessageDetail, allowRemote: boolean, 
   const remote = allowRemote ? ' https: http:' : ''
   const csp = [
     "default-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
     `img-src data: cid:${remote}`,
     `style-src 'unsafe-inline'${remote}`,
     `font-src data:${remote}`,
     'media-src data:'
   ].join('; ')
-  const body = detail.html ? stripDangerous(detail.html) : textToHtml(detail.text)
+  const body = detail.html ? sanitizeEmailHtml(detail.html, allowRemote) : textToHtml(detail.text)
   return (
     '<!doctype html><html><head><meta charset="utf-8">' +
     `<meta http-equiv="Content-Security-Policy" content="${csp}">` +
-    '<base target="_blank">' +
     `<style>${EMAIL_BASE_CSS}${dark ? EMAIL_DARK_CSS : ''}</style></head><body>${body}</body></html>`
   )
 }
@@ -190,8 +399,15 @@ export function buildEmailDocument(detail: MessageDetail, allowRemote: boolean, 
 /** 打印 / 存 PDF 用的版面：顶上带主题、发件人、时间，正文始终用浅色 */
 export function buildPrintDocument(detail: MessageDetail, allowRemote: boolean): string {
   const remote = allowRemote ? ' https: http:' : ''
-  const csp = ["default-src 'none'", `img-src data: cid:${remote}`, `style-src 'unsafe-inline'${remote}`, `font-src data:${remote}`].join('; ')
-  const body = detail.html ? stripDangerous(detail.html) : textToHtml(detail.text)
+  const csp = [
+    "default-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    `img-src data: cid:${remote}`,
+    `style-src 'unsafe-inline'${remote}`,
+    `font-src data:${remote}`
+  ].join('; ')
+  const body = detail.html ? sanitizeEmailHtml(detail.html, allowRemote) : textToHtml(detail.text)
   const row = (label: string, value: string): string =>
     value ? `<tr><td class="k">${label}</td><td>${escapeHtml(value)}</td></tr>` : ''
   const head =
@@ -220,49 +436,37 @@ const DROP_TAGS =
   'script,style,link,meta,base,iframe,frame,frameset,object,embed,form,input,button,select,textarea,title,svg,math,' +
   'noscript,xmp,noembed,noframes,plaintext,listing,template,video,audio,source,track,picture,canvas,applet,dialog'
 
-/** 链接类属性只放行这几种开头，其余一律去掉 */
-function urlAllowed(name: string, value: string, allowRemote: boolean): boolean {
-  const v = value.replace(/[\u0000-\u0020]+/g, '').toLowerCase()
-  if (!v) return true
-  if (name === 'href') return /^(https?:|mailto:|tel:|#)/.test(v)
-  // 图片：内嵌的随时可以；远程的只有用户点过「显示图片」才留
-  if (/^(data:image\/(png|x-png|jpe?g|pjpeg|gif|webp|bmp);|cid:)/.test(v)) return true
-  return allowRemote && /^https?:/.test(v)
-}
-
 /**
- * 回复/转发时把原邮件引用进编辑器。编辑器在应用自己的页面里，
- * 所以必须清洗：去掉脚本、样式表、事件属性；不允许远程图片时把它们删掉。
+ * 回复/转发/草稿恢复时把 HTML 放进主窗口编辑器：
+ * 使用 DOMPurify + 严格内联 CSS 属性白名单清洗，剥离所有 id/class/name（防 DOM Clobbering 与界面样式劫持），
+ * 仅保留编辑器自身依赖的 data-signature / data-quote-head 标记。
  */
-export function sanitizeForQuote(html: string, allowRemote: boolean, keepClass = false): string {
-  const doc = new DOMParser().parseFromString(html, 'text/html')
-  doc.querySelectorAll(DROP_TAGS).forEach((el) => el.remove())
-  doc.body.querySelectorAll('*').forEach((el) => {
+export function sanitizeForQuote(html: string, allowRemote: boolean, _keepClass = false): string {
+  const frag = DOMPurify.sanitize(html, {
+    USE_PROFILES: { html: true },
+    FORCE_BODY: true,
+    FORBID_TAGS: [...COMMON_FORBID_TAGS, 'style'],
+    FORBID_ATTR: [...COMMON_FORBID_ATTR, 'id', 'class', 'name'],
+    ALLOW_DATA_ATTR: false,
+    ADD_ATTR: ['data-signature', 'data-quote-head'],
+    RETURN_DOM_FRAGMENT: true
+  }) as unknown as DocumentFragment
+
+  frag.querySelectorAll('*').forEach((node) => {
+    const el = node as HTMLElement
     for (const attr of [...el.attributes]) {
       const name = attr.name.toLowerCase()
-      const value = attr.value.trim().toLowerCase()
-      if (name.startsWith('on') || name === 'srcset' || name === 'srcdoc' || name === 'ping' || name === 'formaction') {
-        el.removeAttribute(attr.name)
-      } else if (name === 'href' || name === 'src' || name === 'background' || name === 'poster' || name === 'action' || name === 'xlink:href') {
+      if (name === 'href' || name === 'src' || name === 'background' || name === 'poster') {
         if (!urlAllowed(name, attr.value, allowRemote)) el.removeAttribute(attr.name)
-      } else if (name === 'style') {
-        // 会加载外部资源的写法、会盖住编辑器以外界面的定位，整条样式去掉
-        if (/expression\s*\(|image-set|position\s*:\s*(fixed|absolute|sticky)|behavior\s*:|@import/.test(value)) el.removeAttribute(attr.name)
-        else if (/url\s*\(/.test(value) && !(allowRemote && /url\s*\(\s*["']?\s*https?:/.test(value))) {
-          // 只去掉带 url() 的那几条，颜色、字号这些照留
-          const kept = attr.value
-            .split(';')
-            .filter((d) => d.trim() && !/url\s*\(/i.test(d))
-            .join(';')
-          if (kept) el.setAttribute('style', kept)
-          else el.removeAttribute(attr.name)
-        }
-      } else if (!keepClass && (name === 'class' || name === 'id') && el.tagName !== 'A') el.removeAttribute(attr.name)
+      }
     }
-    // 远程图片被去掉地址以后只剩一个空壳，直接删掉
+    sanitizeInlineStyle(el, allowRemote, true)
     if (el.tagName === 'IMG' && !el.getAttribute('src')) el.remove()
   })
-  return doc.body.innerHTML
+
+  const box = document.createElement('div')
+  box.appendChild(frag)
+  return box.innerHTML
 }
 
 /** 把邮件正文的 HTML 转成 Markdown。邮件的排版千奇百怪，这里只求文字、链接、列表、标题不丢 */

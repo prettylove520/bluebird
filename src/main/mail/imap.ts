@@ -103,22 +103,25 @@ function track(client: ImapFlow): () => void {
  * 提前敲一下，断了的在后台就重连好，用的时候已经是通的。8 秒没回应就当它已经断了。
  */
 function keepAlive(account: Account, client: ImapFlow, lane: Lane): void {
+  let activeDead: NodeJS.Timeout | undefined
   const timer = setInterval(() => {
     const a = activity.get(client) ?? { busy: 0, last: Date.now() }
     activity.set(client, a)
     if (!client.usable || a.busy > 0 || Date.now() - a.last < 55000) return
-    a.busy++
+    // 复用 track() 同步刷新 a.bytes 与 a.moved，避免空闲刚发起 NOOP 时被 5 秒 watchdog 误判卡死
+    const release = track(client)
+    const key = connKey(account.id, lane)
+    const gen = conns.get(key)?.gen
     const dead = setTimeout(() => {
+      activeDead = undefined
       // main 连接是打开邮件用的：断了马上在后台重连好，不等用户点开邮件时才去连（那时要多等好几秒，走代理还可能十几秒）
-      const key = connKey(account.id, lane)
-      const gen = conns.get(key)?.gen
       console.warn(`[保活] ${account.email}（${lane}）连接没有回应，已断开${lane === 'main' ? '，马上在后台重连' : '，下次用时重连'}`)
       try {
         client.close()
       } catch {
         // 已经断了
       }
-      if (lane === 'main') {
+      if (lane === 'main' && gen !== undefined) {
         setTimeout(() => {
           // 这期间账号被删了、改了设置、电脑睡了（会主动断开、gen 会变）就不要再连
           const c = conns.get(key)
@@ -127,13 +130,14 @@ function keepAlive(account: Account, client: ImapFlow, lane: Lane): void {
         }, 1500)
       }
     }, 8000)
+    activeDead = dead
     client
       .noop()
       .catch(() => undefined)
       .finally(() => {
         clearTimeout(dead)
-        a.busy = Math.max(0, a.busy - 1)
-        a.last = Date.now()
+        if (activeDead === dead) activeDead = undefined
+        release()
       })
   }, 30000)
   // 卡死检查：连接正在用（打开邮件、刷新列表），却很久一个字节都没收发，多半是代理那头已经悄悄断了。
@@ -162,6 +166,8 @@ function keepAlive(account: Account, client: ImapFlow, lane: Lane): void {
   client.on('close', () => {
     clearInterval(timer)
     clearInterval(watchdog)
+    if (activeDead) clearTimeout(activeDead)
+    activeDead = undefined
   })
 }
 
@@ -174,21 +180,30 @@ function keepAlive(account: Account, client: ImapFlow, lane: Lane): void {
 export type Lane = 'main' | 'bg'
 const connKey = (accountId: string, lane: Lane): string => (lane === 'bg' ? `${accountId}#bg` : accountId)
 
+// 记录单次 connect 失败对应的 OAuth accessToken：hedge 并发竞速时每条尝试独立绑定，避免后启动尝试覆盖先失败尝试的令牌
+const errorTokens = new WeakMap<object, string>()
+
 async function openClient(account: Account, lane: Lane | 'watch' = 'main'): Promise<ImapFlow> {
   const make = async (onStart?: () => void): Promise<ImapFlow> => {
     // 从取登录令牌开始算：令牌过期要先去 Google 换新的，这段时间也算在「连上用了多久」里
     const started = Date.now()
     const opts = await buildImapOptions(account)
+    const usedToken = opts.auth.accessToken
     const client = new ImapFlow(opts)
     // 一定要监听 error，否则断线时会让整个主进程崩溃
     client.on('error', (err: Error) => console.warn(`[imap ${account.email}]`, err.message))
     // 通过代理连的话排队连：一下子冒出十几条连接，有的代理软件会直接掐断。用户正等着的排在前面
-    await (account.useProxy
-      ? withProxySlot(() => {
-          onStart?.()
-          return client.connect()
-        }, lane === 'main' ? 0 : lane === 'bg' ? 1 : 2)
-      : (onStart?.(), client.connect()))
+    try {
+      await (account.useProxy
+        ? withProxySlot(() => {
+            onStart?.()
+            return client.connect()
+          }, lane === 'main' ? 0 : lane === 'bg' ? 1 : 2)
+        : (onStart?.(), client.connect()))
+    } catch (err) {
+      if (usedToken && err && typeof err === 'object') errorTokens.set(err, usedToken)
+      throw err
+    }
     const took = Date.now() - started
     if (took > 2000) console.warn(`[慢] 连上 ${account.email}（${lane}）用了 ${(took / 1000).toFixed(1)} 秒${opts.proxy ? '，走代理' : account.useProxy ? '，代理端口没开、改直连' : ''}`)
     return client
@@ -203,9 +218,10 @@ async function openClient(account: Account, lane: Lane | 'watch' = 'main'): Prom
   try {
     return await connectOnce()
   } catch (err) {
-    // OAuth 令牌可能被提前吊销，强制刷新后再试一次
-    if (account.auth.type === 'oauth2' && isAuthError(err)) {
-      invalidateAccessToken(account.id)
+    // OAuth 令牌可能被提前吊销，仅作废本次抛出错误实际使用的非空失效令牌后再试一次
+    const failedToken = err && typeof err === 'object' ? errorTokens.get(err) : undefined
+    if (account.auth.type === 'oauth2' && isAuthError(err) && failedToken) {
+      invalidateAccessToken(account.id, failedToken)
       return await connectOnce()
     }
     throw err
@@ -408,6 +424,8 @@ export async function testImap(account: Account, password?: string): Promise<voi
 
 export interface NewMailInfo {
   uid: number
+  /** 这批新邮件拉取时 INBOX 的 UIDVALIDITY，供上层合并缓存前校验 */
+  uidValidity?: string
   /** 发件人邮箱地址（小写） */
   address: string
   category: MailCategory
@@ -449,9 +467,18 @@ function pollMs(): number {
   return Math.min(300, Math.max(5, Number.isFinite(sec) && sec > 0 ? sec : 15)) * 1000
 }
 
-// 每个账号收件箱里已经见过的最大 UID；重连后比它大的就是断线期间到的新邮件。
-// 单独放在这里而不是 Watcher 里：电脑睡眠唤醒时监听会整个重建，这个位置不能跟着丢
-const lastSeenUid = new Map<string, number>()
+// 每个账号收件箱里已经见过的最大 UID 及其 UIDVALIDITY；重连后同 UIDVALIDITY 下比它大的就是断线期间到的新邮件。
+// 若 UIDVALIDITY 变更（邮箱迁移/重建），旧 UID 序列已作废，必须重置基线并清理旧缓存，否则会永久漏信或串信。
+const lastSeenState = new Map<string, { uidValidity: string; uid: number }>()
+
+function mailboxValidity(client: ImapFlow): string {
+  const mb = client.mailbox
+  return mb && typeof mb === 'object' && mb.uidValidity != null ? String(mb.uidValidity) : ''
+}
+
+export function forgetWatcherState(accountId: string): void {
+  lastSeenState.delete(accountId)
+}
 
 /** 取一批邮件的发件人和主题，用来弹通知；只要未读的 */
 async function fetchNewInfos(client: ImapFlow, range: string, byUid: boolean, afterUid = 0): Promise<{ mails: NewMailInfo[]; maxUid: number }> {
@@ -485,7 +512,9 @@ export function startWatcher(
   onNew: (mails: NewMailInfo[]) => void,
   onChange: () => void,
   /** 取一批新邮件在列表里显示用的摘要 */
-  summarize?: (client: ImapFlow, uids: number[]) => Promise<MessageSummary[]>
+  summarize?: (client: ImapFlow, uids: number[]) => Promise<MessageSummary[]>,
+  /** 检测到 INBOX 的 UIDVALIDITY 变更时通知上层失效旧缓存 */
+  onValidityChange?: (validity: string) => void
 ): void {
   stopWatcher(account.id)
   const w: Watcher = { stopped: false, retry: 0, exists: 0 }
@@ -526,7 +555,7 @@ export function startWatcher(
       w.poll = undefined
       schedule()
     })
-    // 查有没有新邮件：按 UID 取比「已经见过的最大编号」更大的。服务器推送（exists）和定时的 NOOP 之后都会走这里，
+    // 查有没有新邮件：按 UID 取比「已经见过的最大编号」更大的。服务器推送（exists）或探活确认有增长时走这里，
     // 推送丢了也不会漏；两边同时触发时排队，一次只查一遍，不会提醒两次
     const check = async (): Promise<void> => {
       if (w.checking) {
@@ -537,8 +566,19 @@ export function startWatcher(
       try {
         do {
           w.again = false
-          const after = lastSeenUid.get(account.id)
-          if (after === undefined || w.stopped || w.client !== client || !client.usable) break
+          const state = lastSeenState.get(account.id)
+          if (!state || w.stopped || w.client !== client || !client.usable) break
+          const curValidity = mailboxValidity(client)
+          if (curValidity && state.uidValidity && curValidity !== state.uidValidity) {
+            const box = client.mailbox
+            const newest = box && box.uidNext ? box.uidNext - 1 : 0
+            console.warn(`[watch ${account.email}] INBOX UIDVALIDITY 变更（${state.uidValidity} → ${curValidity}），重置监听基线`)
+            lastSeenState.set(account.id, { uidValidity: curValidity, uid: newest })
+            onValidityChange?.(curValidity)
+            onChange()
+            break
+          }
+          const after = state.uid
           let result: { mails: NewMailInfo[]; maxUid: number }
           try {
             result = await fetchNewInfos(client, `${after + 1}:*`, true, after)
@@ -549,8 +589,12 @@ export function startWatcher(
           }
           // 取的这会儿监听已经被换掉了（唤醒、改设置）：新的监听会负责，这里不要再提醒一遍
           if (w.stopped || w.client !== client) break
-          if (result.maxUid > after) lastSeenUid.set(account.id, result.maxUid)
+          const batchValidity = curValidity || state.uidValidity
+          if (result.maxUid > after) {
+            lastSeenState.set(account.id, { uidValidity: batchValidity, uid: result.maxUid })
+          }
           if (result.mails.length) {
+            if (batchValidity) for (const m of result.mails) m.uidValidity = batchValidity
             await attachSummaries(client, result.mails)
             if (w.stopped || w.client !== client) break
             onNew(result.mails.slice(-20))
@@ -571,9 +615,13 @@ export function startWatcher(
         console.warn(`[watch ${account.email}] 取新邮件摘要失败`, (err as Error).message)
       }
     }
+    // 执行 STATUS / 重开邮箱期间抑制 imapflow 内部同步 emit('exists')，防止抢跑 check() 或提前改写 w.exists
+    let suppressExists = false
     client.on('exists', (data: { count: number; prevCount: number }) => {
+      if (suppressExists) return
       w.exists = data.count
       if (data.count > data.prevCount) void check()
+      else if (data.count < data.prevCount) onChange()
     })
     client.on('expunge', () => onChange())
     client.on('flags', () => onChange())
@@ -583,54 +631,132 @@ export function startWatcher(
       if (w.stopped) return
       w.retry = 0
       w.exists = client.mailbox ? client.mailbox.exists : 0
+      // 支持标准 IDLE 且推送可靠的服务器（Gmail/Outlook/163/iCloud 等）不再每 15 秒强行打断 IDLE 和空转 UID FETCH，
+      // 仅按至少 90 秒间隔发 NOOP 检测静默断线；QQ 等推送不可靠或不支持 IDLE 的服务器用轻量 STATUS (UIDNEXT) 探查新信
+      const unreliableIdle = !client.capabilities?.has('IDLE') || account.provider === 'qq' || /(^|\.)qq\.com$/i.test(account.imap.host)
+      const nextPollMs = (): number => (unreliableIdle ? pollMs() : Math.max(pollMs(), 90000))
       if (w.poll) clearTimeout(w.poll)
       // 每次问完再定下一次：间隔随时按设置里的最新值来，上一次还没回来也不会堆积
       const ask = (): void => {
         if (w.stopped || w.client !== client || !client.usable) return
-        // 连接被代理或路由悄悄掐断时，NOOP 不会报错也不会回来，监听就这么干等下去、再也收不到新邮件。
-        // 所以 12 秒没回应就认定断了，关掉它，close 事件会触发自动重连（并补上断线期间到的新邮件）
-        const dead = setTimeout(() => {
-          if (w.stopped || w.client !== client) return
-          console.warn(`[watch ${account.email}] 连接没有回应，重新连接`)
-          try {
-            client.close()
-          } catch {
-            // 已经断了
-          }
-        }, 12000)
-        client
-          .noop()
-          .catch(() => undefined)
-          .finally(() => {
-            clearTimeout(dead)
+        // 连接被代理或路由悄悄掐断时，NOOP/STATUS 不会报错也不会回来，监听就这么干等下去、再也收不到新邮件。
+        // 阶段性重置超时：每阶段 12-15 秒没回应就认定断了，关掉它，close 事件会触发自动重连
+        let dead: NodeJS.Timeout | undefined
+        const armDead = (ms: number): void => {
+          if (dead) clearTimeout(dead)
+          dead = setTimeout(() => {
             if (w.stopped || w.client !== client) return
-            // 服务器的「有新邮件」推送有时不来：问完之后自己看一眼收件箱封数变了没有
-            // 推送和封数都靠不住的邮箱（QQ 实测漏过）：每轮再按 UID 直接问一遍，比已见过的最大编号大的就是新邮件
-            void check()
+            console.warn(`[watch ${account.email}] 连接没有回应，重新连接`)
+            try {
+              client.close()
+            } catch {
+              // 已经断了
+            }
+          }, ms)
+        }
+        armDead(12000)
+        void (async () => {
+          try {
+            await client.noop().catch(() => undefined)
+            if (w.stopped || w.client !== client || !client.usable) return
             const now = client.mailbox ? client.mailbox.exists : w.exists
+            const boxUidNext = client.mailbox && client.mailbox.uidNext ? client.mailbox.uidNext - 1 : 0
+            const curState = lastSeenState.get(account.id)
+            const curSeen = curState?.uid ?? 0
+            let shouldCheck = now > w.exists || (curState !== undefined && boxUidNext > curSeen)
             if (now !== w.exists) {
               const grew = now > w.exists
               w.exists = now
-              // 上面已经按 UID 问过一遍了，这里只记一笔，不再重复去取
               if (grew) console.warn(`[watch ${account.email}] 没收到推送，但收件箱多了邮件`)
+              else onChange()
             }
-            w.poll = setTimeout(ask, pollMs())
-          })
+            // QQ 等对 IDLE 与 NOOP 都可能漏报新邮件的邮箱：用轻量 STATUS(uidNext/messages/uidValidity) 确认真有增长再 UID FETCH
+            if (!shouldCheck && unreliableIdle && curState) {
+              const prevExists = w.exists
+              suppressExists = true
+              try {
+                armDead(12000)
+                const st = await client.status('INBOX', { uidNext: true, messages: true, uidValidity: true }).catch(() => undefined)
+                if (w.stopped || w.client !== client || !client.usable) return
+                if (st) {
+                  const stValidity = st.uidValidity != null ? String(st.uidValidity) : ''
+                  if (stValidity && curState.uidValidity && stValidity !== curState.uidValidity) {
+                    const newest = st.uidNext ? st.uidNext - 1 : 0
+                    console.warn(`[watch ${account.email}] STATUS 检测到 UIDVALIDITY 变更（${curState.uidValidity} → ${stValidity}），重建监听连接`)
+                    lastSeenState.set(account.id, { uidValidity: stValidity, uid: newest })
+                    onValidityChange?.(stValidity)
+                    onChange()
+                    client.close()
+                    return
+                  }
+                  const hasNew = (st.uidNext && st.uidNext - 1 > curSeen) || (typeof st.messages === 'number' && st.messages > prevExists)
+                  const shrunk = typeof st.messages === 'number' && st.messages < prevExists
+                  if (hasNew || shrunk) {
+                    // QQ 等服务器当前 SELECT 视图可能已过期：延长超时并重开 INBOX 刷新视图，再核对 UIDVALIDITY
+                    armDead(15000)
+                    try {
+                      await client.mailboxClose()
+                      await client.mailboxOpen('INBOX')
+                    } catch {
+                      client.close()
+                      return
+                    }
+                    if (w.stopped || w.client !== client || !client.usable) return
+                    const reopenValidity = mailboxValidity(client)
+                    if (reopenValidity && curState.uidValidity && reopenValidity !== curState.uidValidity) {
+                      const newest = client.mailbox && client.mailbox.uidNext ? client.mailbox.uidNext - 1 : 0
+                      console.warn(`[watch ${account.email}] 重开 INBOX 检测到 UIDVALIDITY 变更（${curState.uidValidity} → ${reopenValidity}）`)
+                      lastSeenState.set(account.id, { uidValidity: reopenValidity, uid: newest })
+                      onValidityChange?.(reopenValidity)
+                      onChange()
+                      return
+                    }
+                    w.exists = client.mailbox ? client.mailbox.exists : (st.messages ?? prevExists)
+                    if (hasNew) shouldCheck = true
+                    else onChange()
+                  }
+                }
+              } finally {
+                suppressExists = false
+              }
+            }
+            if (shouldCheck) void check()
+          } finally {
+            if (dead) clearTimeout(dead)
+            if (!w.stopped && w.client === client && client.usable) {
+              w.poll = setTimeout(ask, nextPollMs())
+            }
+          }
+        })()
       }
-      w.poll = setTimeout(ask, pollMs())
-      // 打开后 imapflow 会自动进入 IDLE 等待推送；服务器不支持 IDLE 时会退化成定时 NOOP
+      w.poll = setTimeout(ask, nextPollMs())
+      // 打开后 imapflow 会自动进入 IDLE 等待推送；服务器不支持 IDLE 时会退化成定时探查
       const box = client.mailbox
+      const validity = mailboxValidity(client)
       const newest = box && box.uidNext ? box.uidNext - 1 : 0
-      const after = lastSeenUid.get(account.id)
-      if (after === undefined) {
-        // 第一次连上：只记下当前位置，已有的邮件不提醒（收件箱是空的就从 0 算起）
-        lastSeenUid.set(account.id, newest)
-      } else if (newest > after) {
-        // 断线重连：把断线期间到的新邮件补上提醒
-        await check()
-      } else if (newest) {
-        // 重连了但没有新邮件：已读状态之类可能变了，让界面刷新一下
+      const prev = lastSeenState.get(account.id)
+      if (!prev) {
+        // 第一次连上：只记下当前位置和 UIDVALIDITY，已有的邮件不提醒（收件箱是空的就从 0 算起）
+        lastSeenState.set(account.id, { uidValidity: validity, uid: newest })
+        if (validity) onValidityChange?.(validity)
+      } else if (validity && prev.uidValidity && prev.uidValidity !== validity) {
+        // UIDVALIDITY 变化：邮箱已重建，作废旧基线与缓存并通知界面全量刷新
+        console.warn(`[watch ${account.email}] 重连检测到 UIDVALIDITY 变更（${prev.uidValidity} → ${validity}），重置监听基线`)
+        lastSeenState.set(account.id, { uidValidity: validity, uid: newest })
+        onValidityChange?.(validity)
         onChange()
+      } else {
+        if (validity && !prev.uidValidity) {
+          lastSeenState.set(account.id, { uidValidity: validity, uid: prev.uid })
+          onValidityChange?.(validity)
+        }
+        if (newest > prev.uid) {
+          // 断线重连：把断线期间到的新邮件补上提醒
+          await check()
+        } else if (newest) {
+          // 重连了但没有新邮件：已读状态之类可能变了，让界面刷新一下
+          onChange()
+        }
       }
     } catch (err) {
       console.warn(`[watch ${account.email}] 打开收件箱失败`, (err as Error).message)

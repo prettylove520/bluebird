@@ -33,17 +33,18 @@ import {
   getCachedDetail,
   getCachedFolders,
   getCachedList,
+  getFolderUidValidity,
   putCachedDetail,
   putCachedFolders,
   putCachedList
 } from './cache'
-import { appendFileSync, existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs'
+import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { addOAuthAccount, addPasswordAccount, listPresets, reauthAccount, removeAccount, updateAccount, type AccountPatch } from './accounts'
 import { detect } from './presets'
 import { cancelOAuth, getAccessToken } from './oauth'
-import { buildDiagnostics } from './diagnostics'
+import { buildDiagnostics, redact } from './diagnostics'
 import { scheduleDraftSync } from './draftsync'
-import { cleanAi, dataDir, defaultSettingsCopy, getAccount, getAccounts, getSettings, getTranslateKey, saveSettings, setAiKey, setTranslateKey } from './store'
+import { cleanAi, dataDir, defaultSettingsCopy, getAccount, getAccounts, getPublicSettings, getSettings, getTranslateKey, saveSettings, setAiKey, setTranslateKey } from './store'
 import { translateTexts, translateUsage } from './translate'
 import { detectProxy, httpFetch, testProxy, proxyAlive } from './net'
 import { isKnownSender, listContacts, removeContact, searchContacts } from './contacts'
@@ -53,7 +54,7 @@ import type { AiRequest } from '../shared/ai'
 import { checkForUpdate, checkIfStale, downloadUpdate, initUpdater, installUpdate, updateStatus } from './updater'
 import { allowPath, BACKUP_FILE, backupInfo, backupMeta, detectBackup, disableBackup, enableBackup, flushBackup, initBackup, restoreBackup, writeBackup } from './backup'
 import { ICON_PNG_BASE64 } from './icon'
-import { dropClient, isConnecting, kickWatchers, startWatcher, stopAll, stopWatcher } from './mail/imap'
+import { dropClient, forgetWatcherState, isConnecting, kickWatchers, startWatcher, stopAll, stopWatcher } from './mail/imap'
 import {
   archiveMessage,
   deleteMessage,
@@ -82,12 +83,16 @@ import {
   searchMessages,
   setFlag,
   markSeenSoon,
+  flushPendingSeen,
   searchCached,
+  initPendingSeen,
   resumePendingSeen,
   applyPendingSeen,
-  summarizeUids
+  summarizeUids,
+  handleFolderUidValidity
 } from './mail/service'
 import { sendMessage, warmSmtp } from './mail/smtp'
+import { assertAttachmentsAuthorized, authorizeAttachmentPath, isAuthorizedAttachment, seedAuthorizedAttachments } from './mail/attachment-guard'
 import { applyRules, cleanRules, runOnInbox } from './rules'
 
 const APP_ID = 'com.bluebird.desktop'
@@ -96,6 +101,8 @@ let tray: Tray | null = null
 let quitting = false
 // 另开的附件预览窗口（看 PDF 用）
 const viewers = new Set<BrowserWindow>()
+// 「用其他程序打开」落盘的临时附件目录：定时及退出时清理，避免敏感文件长期残留
+const openedTempDirs = new Set<string>()
 let rendererCrashes = 0
 let crashReset: NodeJS.Timeout | undefined
 
@@ -114,8 +121,8 @@ function showNote(options: { title: string; body?: string; silent?: boolean }, o
     onClick?.()
   })
   note.on('close', done)
-  // 记下系统有没有真的把通知弹出来：Windows 的「请勿打扰」「专注助手」会悄悄吞掉，出问题时看日志就知道
-  note.on('show', () => console.warn(`[通知] 系统已弹出：${options.title}`))
+  // 记下系统有没有真的把通知弹出来（不记录标题里的发件人/邮件主题，避免隐私落盘）
+  note.on('show', () => console.warn('[通知] 系统已弹出'))
   note.on('failed', (_e, err) => {
     console.warn(`[通知] 系统通知弹出失败：${err}`)
     done()
@@ -137,20 +144,61 @@ function showWindow(): void {
   win.focus()
 }
 
-// 安装版没有黑色窗口可以看输出，把警告和错误写到数据文件夹的 bluebird.log 里，出问题时方便排查
+// 安装版没有黑色窗口可以看输出，把警告和错误脱敏后写到数据文件夹的 bluebird.log 里，出问题时方便排查
+const MAX_LOG_BYTES = 2 * 1024 * 1024
+function formatLogArg(a: unknown): string {
+  if (a instanceof Error) {
+    const code = (a as { code?: unknown }).code
+    const tag = code ? `[${String(code)}] ` : ''
+    if (a.stack) return tag && !a.stack.includes(String(code)) ? `${tag}${a.stack}` : a.stack
+    return `${tag}${a.name}: ${a.message}`
+  }
+  if (typeof a === 'string') return a
+  try {
+    return JSON.stringify(a)
+  } catch {
+    return String(a)
+  }
+}
+
 function setupFileLog(): void {
   if (!app.isPackaged) return
   const file = join(app.getPath('userData'), 'bluebird.log')
-  // 日志超过 2 MB 就把旧的改名留一份，重新开始写，免得越积越大
+  const oldFile = join(app.getPath('userData'), 'bluebird.old.log')
+  let logBytes = 0
+  const rotateIfNeeded = (incoming: number): void => {
+    try {
+      if (logBytes + incoming > MAX_LOG_BYTES && existsSync(file)) {
+        try {
+          rmSync(oldFile, { force: true })
+        } catch {
+          // 覆盖即可
+        }
+        renameSync(file, oldFile)
+        logBytes = 0
+      }
+    } catch {
+      // 改名失败就继续往后写
+    }
+  }
   try {
-    if (existsSync(file) && statSync(file).size > 2 * 1024 * 1024) renameSync(file, join(app.getPath('userData'), 'bluebird.old.log'))
+    if (existsSync(file)) {
+      logBytes = statSync(file).size
+      rotateIfNeeded(0)
+    }
   } catch {
-    // 改名失败就继续往后写
+    logBytes = 0
   }
   const write = (level: string, args: unknown[]): void => {
     try {
-      const text = args.map((a) => (a instanceof Error ? a.stack || a.message : typeof a === 'string' ? a : JSON.stringify(a))).join(' ')
-      appendFileSync(file, `${new Date().toISOString()} [${level}] ${text}\n`)
+      // 先对足够长的原文脱敏再截断，避免长令牌/JWT 跨越截断边界漏脱敏
+      const raw = args.map(formatLogArg).join(' ').slice(0, 16000)
+      const safe = redact(raw).slice(0, 4000)
+      const line = `${new Date().toISOString()} [${level}] ${safe}\n`
+      const bytes = Buffer.byteLength(line, 'utf8')
+      rotateIfNeeded(bytes)
+      appendFileSync(file, line)
+      logBytes += bytes
     } catch {
       // 写日志失败就算了
     }
@@ -305,7 +353,7 @@ function createWindow(): void {
 
   // 邮件里的链接一律用系统浏览器打开；mailto 链接在本程序里写信
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('mailto:')) {
+    if (/^mailto:/i.test(url)) {
       send('compose:mailto', url)
     } else if (/^https?:\/\//i.test(url)) {
       shell.openExternal(url).catch(() => undefined)
@@ -313,12 +361,43 @@ function createWindow(): void {
     return { action: 'deny' }
   })
 
+  // 仅在开发模式下放行 Vite 开发服务器同源导航；打包态严禁读取环境变量放行外部地址
+  const devOrigin = (() => {
+    if (app.isPackaged || !process.env['ELECTRON_RENDERER_URL']) return ''
+    try {
+      return new URL(process.env['ELECTRON_RENDERER_URL']).origin
+    } catch {
+      return ''
+    }
+  })()
+  const isDevOrigin = (url: string): boolean => {
+    if (!devOrigin) return false
+    try {
+      return new URL(url).origin === devOrigin
+    } catch {
+      return false
+    }
+  }
+
   // 防止界面被导航到别的页面
   win.webContents.on('will-navigate', (e, url) => {
-    const devUrl = process.env['ELECTRON_RENDERER_URL']
-    if (devUrl && url.startsWith(devUrl)) return
+    if (isDevOrigin(url)) return
     e.preventDefault()
     if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => undefined)
+  })
+
+  // 防止邮件正文 iframe 借 <meta refresh> 或其他方式自行跳转到外部网页或任意本地文件
+  const rendererFileUrl = pathToFileURL(join(__dirname, '../renderer/index.html')).href.toLowerCase()
+  win.webContents.on('will-frame-navigate', (e: { url: string; isMainFrame?: boolean; preventDefault: () => void }) => {
+    const url = e.url || ''
+    if (!e.isMainFrame) {
+      if (url === 'about:srcdoc' || url === 'about:blank' || url.startsWith('about:srcdoc#')) return
+      e.preventDefault()
+      return
+    }
+    if (isDevOrigin(url)) return
+    if (url.toLowerCase().split(/[?#]/)[0] === rendererFileUrl) return
+    e.preventDefault()
   })
 
   if (!app.isPackaged && process.env['ELECTRON_RENDERER_URL']) {
@@ -401,10 +480,17 @@ function watch(account: Account): void {
             size: 0
           })
         )
+      // 若规则执行期间 INBOX 发生 UIDVALIDITY 变更，不能把旧 UID 空间的摘要并入新缓存或推给界面
+      const batchValidity = incoming[0]?.uidValidity
+      const curValidity = getFolderUidValidity(account.id, 'INBOX')
+      if (batchValidity && curValidity && batchValidity !== curValidity) {
+        send('mail:changed', { accountId: account.id })
+        return
+      }
       if (fresh.length) {
         try {
           const cached = getCachedList(account.id, 'INBOX')
-          if (cached) {
+          if (cached && (!batchValidity || !cached.uidValidity || cached.uidValidity === batchValidity)) {
             const have = new Set(cached.messages.map((m) => m.uid))
             const add = fresh.filter((m) => !have.has(m.uid))
             if (add.length) putCachedList(account.id, 'INBOX', { ...cached, messages: [...add, ...cached.messages].slice(0, 100), total: cached.total + add.length })
@@ -442,7 +528,10 @@ function watch(account: Account): void {
       })
     },
     () => send('mail:changed', { accountId: account.id }),
-    (client, uids) => summarizeUids(client, account, 'INBOX', uids)
+    (client, uids) => summarizeUids(client, account, 'INBOX', uids),
+    (validity) => {
+      handleFolderUidValidity(account.id, 'INBOX', validity)
+    }
   )
 }
 
@@ -790,11 +879,14 @@ function need(accountId: string): Account {
   return a
 }
 
-// 双击就能执行代码、或者能绕过系统安全提示的文件类型：不直接打开，只允许另存
+// 双击就能执行代码、含宏、加载脚本或能绕过系统安全提示的文件类型：不直接打开，只允许另存
 const DANGEROUS_EXT = new Set(
   (
-    '.exe .bat .cmd .com .scr .pif .js .jse .vbs .vbe .vb .wsf .wsh .ws .wsc .sct .ps1 .psm1 .ps1xml .msi .msp .msc .lnk .hta .jar .reg .cpl ' +
-    '.chm .url .scf .inf .gadget .application .appref-ms .appx .msix .appinstaller .iso .img .vhd .vhdx .xll .settingcontent-ms .library-ms .diagcab .py .pyw'
+    '.exe .bat .cmd .com .scr .pif .js .jse .vbs .vbe .vb .vbp .wsf .wsh .ws .wsc .sct .ps1 .ps2 .psc1 .psm1 .ps1xml .msh .msh1 .msh2 .mshxml .msh1xml .msh2xml ' +
+    '.msi .msp .msc .lnk .hta .jar .jnlp .reg .cpl .ocx .dll .sys .drv .efi ' +
+    '.chm .url .scf .inf .gadget .application .appref-ms .appx .msix .appinstaller .iso .img .vhd .vhdx .wim .cab .xll ' +
+    '.settingcontent-ms .library-ms .search-ms .searchconnector-ms .diagcab .rdp .iqy .slk ' +
+    '.html .htm .xhtml .svg .mht .mhtml .docm .xlsm .pptm .dotm .xltm .xlam .ppam .sldm .vsmacros .py .pyw .sh .rb .pl'
   ).split(' ')
 )
 
@@ -830,8 +922,54 @@ function pdfSession(): ReturnType<typeof session.fromPartition> {
   return pdfSes
 }
 
+// 打印 / 存 PDF 窗口使用的隔离 Session：按当前临时 mail.html 精确白名单限制 file:// 访问，
+// 未允许远程图片时拦截一切联网请求，避免打印窗口共享默认 Cookie 或借 file:// 泄露本地文件
+const allowedPrintUrls = new Set<string>()
+let printSesBlock: ReturnType<typeof session.fromPartition> | null = null
+let printSesRemote: ReturnType<typeof session.fromPartition> | null = null
+function printSession(allowRemote: boolean): ReturnType<typeof session.fromPartition> {
+  if (allowRemote) {
+    if (!printSesRemote) {
+      printSesRemote = session.fromPartition('bluebird-print-remote', { cache: false })
+      printSesRemote.webRequest.onBeforeRequest((details, done) => {
+        const u = details.url
+        if (/^(data:|about:)/i.test(u) || /^https?:\/\//i.test(u)) return done({ cancel: false })
+        if (/^file:\/\//i.test(u) && allowedPrintUrls.has(u.toLowerCase().split(/[?#]/)[0])) return done({ cancel: false })
+        done({ cancel: true })
+      })
+    }
+    return printSesRemote
+  }
+  if (!printSesBlock) {
+    printSesBlock = session.fromPartition('bluebird-print-block', { cache: false })
+    printSesBlock.webRequest.onBeforeRequest((details, done) => {
+      const u = details.url
+      if (/^(data:|about:)/i.test(u)) return done({ cancel: false })
+      if (/^file:\/\//i.test(u) && allowedPrintUrls.has(u.toLowerCase().split(/[?#]/)[0])) return done({ cancel: false })
+      done({ cancel: true })
+    })
+  }
+  return printSesBlock
+}
+
+const WIN_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])([ .]|$)/i
+
 function safeFilename(name: string): string {
-  return (name || '附件').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 180)
+  let clean = (name || '附件').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().replace(/[. ]+$/, '')
+  if (!clean || clean === '.' || clean === '..') clean = '附件'
+  if (clean.length > 180) {
+    // 截断超长文件名时保留扩展名，避免把 .exe 等后缀截断导致类型判断失效
+    const ext = extname(clean).slice(0, 24)
+    const stem = clean.slice(0, Math.max(1, 180 - ext.length)).replace(/[. ]+$/, '') || '附件'
+    clean = stem + ext
+  }
+  // 在截断和去尾随空格之后再检查保留设备名，防止「con<180空格>.txt」截断后绕过
+  if (WIN_RESERVED_NAME.test(clean)) {
+    const ext = extname(clean).slice(0, 24)
+    const stem = clean.slice(0, clean.length - ext.length)
+    clean = ('_' + stem).slice(0, Math.max(2, 180 - ext.length)) + ext
+  }
+  return clean
 }
 
 function registerIpc(): void {
@@ -839,7 +977,7 @@ function registerIpc(): void {
 
   handle('app:state', () => ({
     accounts: getAccounts(),
-    settings: getSettings(),
+    settings: getPublicSettings(),
     presets: listPresets(),
     info: info(),
     data: getData(),
@@ -856,7 +994,15 @@ function registerIpc(): void {
     if (patch.blocked) allowed.blocked = patch.blocked
     if (patch.templates) allowed.templates = patch.templates
     if (patch.quickReplies) allowed.quickReplies = patch.quickReplies
-    if (patch.drafts) allowed.drafts = patch.drafts.filter((x) => !sentDrafts.has(x.id))
+    if (patch.drafts) {
+      allowed.drafts = patch.drafts
+        .filter((x) => !sentDrafts.has(x.id))
+        .map((d) => ({
+          ...d,
+          // 草稿里的本地路径附件必须经过授权，避免渲染进程通过保存草稿洗白未授权路径
+          attachments: Array.isArray(d.attachments) ? d.attachments.filter((a) => !a.path || isAuthorizedAttachment(a.path)) : []
+        }))
+    }
     if (patch.accepted) allowed.accepted = patch.accepted
     if (patch.rules) allowed.rules = cleanRules(patch.rules)
     return updateData(allowed)
@@ -878,12 +1024,14 @@ function registerIpc(): void {
   handle('schedule:add', (message: OutgoingMessage, sendAt: number) => {
     need(message.accountId)
     if (!message.to.trim() && !message.cc.trim() && !message.bcc.trim()) throw new Error('请至少填写一个收件人')
+    assertAttachmentsAuthorized(message.attachments)
     return updateData({ scheduled: [...getData().scheduled, { id: randomUUID(), sendAt, message }] })
   })
   // 撤销发送：点「发送」后先等几秒再真正发出。放进和定时发送同一个队列里，这样即使这几秒里退出了程序，下次打开也会补发
   handle('send:later', (message: OutgoingMessage, seconds: number, draftId?: string) => {
     need(message.accountId)
     if (!message.to.trim() && !message.cc.trim() && !message.bcc.trim()) throw new Error('请至少填写一个收件人')
+    assertAttachmentsAuthorized(message.attachments)
     const wait = Math.min(60, Math.max(1, Math.round(Number(seconds) || 5))) * 1000
     const item: ScheduledMail = {
       id: randomUUID(),
@@ -943,7 +1091,7 @@ function registerIpc(): void {
       for (const a of getAccounts()) dropClient(a.id)
       watchAll()
     }
-    return getSettings()
+    return getPublicSettings()
   })
 
   // 主屏背景图：选好的图片缩小后存到数据文件夹，界面用 data URL 显示
@@ -1091,7 +1239,7 @@ function registerIpc(): void {
     const cached = getCachedDetail(accountId, folder, uid)
     // 旧版本存下来的缓存里没有退订信息，遇到就重新取一次
     if (cached && cached.v === DETAIL_VERSION) {
-      if (markSeen !== false) markSeenSoon(account, folder, uid)
+      if (markSeen !== false) markSeenSoon(account, folder, uid, cached.uidValidity)
       return forReader(account, cached)
     }
     let detail: MessageDetail
@@ -1293,7 +1441,10 @@ function registerIpc(): void {
   handle('mail:move', (accountId: string, folder: string, uids: number | number[], target: string) =>
     moveMessage(need(accountId), folder, uids, target)
   )
-  handle('mail:send', (msg: OutgoingMessage) => sendMessage(need(msg.accountId), msg))
+  handle('mail:send', (msg: OutgoingMessage) => {
+    assertAttachmentsAuthorized(msg.attachments)
+    return sendMessage(need(msg.accountId), msg)
+  })
 
   handle('attachment:save', async (accountId: string, folder: string, uid: number, index: number) => {
     const att = await getAttachment(need(accountId), folder, uid, index)
@@ -1317,8 +1468,9 @@ function registerIpc(): void {
     return true
   })
 
-  // 打印 / 存成 PDF：在一个看不见的窗口里排版。这个窗口禁用脚本，邮件里的代码不会执行
-  handle('mail:print', async (html: string, pdf: boolean, name: string) => {
+  // 打印 / 存成 PDF：在隔离 Session 的不可见窗口里排版。窗口禁用脚本、拦截子框架导航并限制文件/联网访问
+  handle('mail:print', async (html: string, pdf: boolean, name: string, allowRemote = false) => {
+    if (typeof html !== 'string' || html.length > 12 * 1024 * 1024) throw new Error('要打印的邮件内容过大，无法生成')
     let target = ''
     if (pdf) {
       const res = await dialog.showSaveDialog(win!, {
@@ -1328,32 +1480,46 @@ function registerIpc(): void {
       if (res.canceled || !res.filePath) return false
       target = res.filePath
     }
-    const dir = join(app.getPath('temp'), 'bluebird', 'print-' + Date.now())
-    await mkdir(dir, { recursive: true })
+    const dir = join(app.getPath('temp'), 'bluebird', 'print-' + randomUUID())
     const file = join(dir, 'mail.html')
-    await writeFile(file, html, 'utf8')
-    const pw = new BrowserWindow({
-      show: false,
-      width: 900,
-      height: 1200,
-      webPreferences: { javascript: false, sandbox: true, contextIsolation: true, nodeIntegration: false }
-    })
-    pw.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-    // 邮件里如果藏了自动跳转，不让它把这个窗口带到别的网页去
-    pw.webContents.on('will-navigate', (e: { preventDefault(): void }) => e.preventDefault())
+    const fileUrl = pathToFileURL(file).href.toLowerCase()
+    let pw: BrowserWindow | null = null
     const cleanup = (): void => {
-      if (!pw.isDestroyed()) pw.destroy()
+      allowedPrintUrls.delete(fileUrl)
+      if (pw && !pw.isDestroyed()) pw.destroy()
       void rm(dir, { recursive: true, force: true }).catch(() => undefined)
     }
     try {
+      await mkdir(dir, { recursive: true })
+      await writeFile(file, html, 'utf8')
+      allowedPrintUrls.add(fileUrl)
+      pw = new BrowserWindow({
+        show: false,
+        width: 900,
+        height: 1200,
+        webPreferences: {
+          javascript: false,
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          session: printSession(!!allowRemote)
+        }
+      })
+      pw.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      // 邮件里如果藏了自动跳转或子框架递归加载自身，全部拦下
+      pw.webContents.on('will-navigate', (e: { preventDefault(): void }) => e.preventDefault())
+      pw.webContents.on('will-frame-navigate', (e: { url: string; isMainFrame?: boolean; preventDefault(): void }) => {
+        if (!e.isMainFrame || e.url.toLowerCase().split(/[?#]/)[0] !== fileUrl) e.preventDefault()
+      })
       await pw.loadFile(file)
       if (pdf) {
         const data: Buffer = await pw.webContents.printToPDF({ printBackground: true, pageSize: 'A4' })
         await writeFile(target, data)
         return true
       }
+      const winToPrint = pw
       return await new Promise<boolean>((resolve, reject) => {
-        pw.webContents.print({ printBackground: true }, (ok: boolean, reason: string) => {
+        winToPrint.webContents.print({ printBackground: true }, (ok: boolean, reason: string) => {
           // 用户在打印对话框里点了取消不算出错
           if (ok || !reason || /cancel/i.test(reason)) resolve(ok)
           else reject(new Error(`打印失败：${reason}`))
@@ -1399,7 +1565,10 @@ function registerIpc(): void {
     // 账号换了一批之后：连接、缓存和界面都按现在磁盘上的账号重新来一遍
     const resync = (): void => {
       stopAll()
-      for (const id of before) forgetAccount(id)
+      for (const id of before) {
+        forgetWatcherState(id)
+        forgetAccount(id)
+      }
       resetMemoryCaches()
       clearCache()
       // 自己选的主屏背景图不在备份里，这台电脑上没有的话就换回默认背景
@@ -1408,6 +1577,7 @@ function registerIpc(): void {
         saveSettings({ ...s, general: { ...s.general, homeBackground: 'auto' } })
       }
       applySettings()
+      seedAuthorizedAttachments(getData())
       watchAll()
       setTimeout(() => {
         if (win && !win.isDestroyed()) win.webContents.reload()
@@ -1509,7 +1679,7 @@ function registerIpc(): void {
       return { kind: 'text', name, text, truncated: att.content.length > limit }
     }
     if (ext === '.pdf') {
-      const dir = join(app.getPath('temp'), 'bluebird', String(Date.now()))
+      const dir = join(app.getPath('temp'), 'bluebird', 'pdf-' + randomUUID())
       await mkdir(dir, { recursive: true })
       const file = join(dir, name)
       await writeFile(file, att.content)
@@ -1556,14 +1726,37 @@ function registerIpc(): void {
     if (DANGEROUS_EXT.has(extname(name).toLowerCase())) {
       throw new Error('这是可执行文件，为了安全不直接打开。如果确认来源可靠，请先「保存」再自行处理。')
     }
-    const dir = join(app.getPath('temp'), 'bluebird', String(Date.now()))
+    const dir = join(app.getPath('temp'), 'bluebird', 'open-' + randomUUID())
     await mkdir(dir, { recursive: true })
     const file = join(dir, name)
     await writeFile(file, att.content)
     await markFromInternet(file)
+    openedTempDirs.add(dir)
+    // 敏感附件不长期驻留磁盘：30 分钟后尝试清理（若仍被外部程序占用则在退出时兜底清理）
+    setTimeout(() => {
+      void rm(dir, { recursive: true, force: true })
+        .then(() => openedTempDirs.delete(dir))
+        .catch(() => undefined)
+    }, 30 * 60 * 1000).unref?.()
     const err = await shell.openPath(file)
-    if (err) throw new Error(err)
+    if (err) {
+      openedTempDirs.delete(dir)
+      void rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      throw new Error(err)
+    }
     return true
+  })
+
+  // 仅接受来自主窗口预加载脚本在原生 drop（isTrusted）事件中同步上报的文件路径
+  ipcMain.on('attachment:authorizeDrop', (e, paths: unknown) => {
+    if (!win || e.sender !== win.webContents || !Array.isArray(paths)) {
+      e.returnValue = false
+      return
+    }
+    for (const p of paths.slice(0, 50)) {
+      if (typeof p === 'string') authorizeAttachmentPath(p)
+    }
+    e.returnValue = true
   })
 
   handle('dialog:pickFiles', async (): Promise<ComposeAttachment[]> => {
@@ -1571,6 +1764,7 @@ function registerIpc(): void {
     if (res.canceled) return []
     const out: ComposeAttachment[] = []
     for (const p of res.filePaths) {
+      if (!authorizeAttachmentPath(p)) continue
       const s = await stat(p)
       out.push({ path: p, filename: basename(p), size: s.size })
     }
@@ -1598,6 +1792,8 @@ app.whenReady().then(() => {
   if (app.isPackaged) Menu.setApplicationMenu(null)
   // 清掉以前「打开附件」「打印」留下的临时文件
   void rm(join(app.getPath('temp'), 'bluebird'), { recursive: true, force: true }).catch(() => undefined)
+  // 把本机既有草稿和定时队列里的附件路径预登记进白名单
+  seedAuthorizedAttachments(getData())
   registerIpc()
   let notifiedVersion = ''
   initUpdater((s) => {
@@ -1619,6 +1815,8 @@ app.whenReady().then(() => {
   })
   applySettings()
   createWindow()
+  // 先把上次遗留的待标已读队列同步载入内存（确保启动前 20 秒内手动标未读或 UIDVALIDITY 变更能即时取消），20 秒后再发起网络重试
+  initPendingSeen((id) => getAccount(id))
   watchAll()
   // 草稿同步到服务器：草稿一有变化就（停几秒后）上传；启动后也补传一次上次没传成的
   onDraftsChange(() => scheduleDraftSync())
@@ -1717,7 +1915,17 @@ app.on('before-quit', (e) => {
     return
   }
   quitting = true
-  // 还没来得及写的自动备份，退出前补上
+  // 清理本次会话里打开附件产生的临时目录
+  for (const dir of [...openedTempDirs]) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+      openedTempDirs.delete(dir)
+    } catch {
+      // 若外部程序仍占着文件，留待下次启动时兜底清理
+    }
+  }
+  // 还没来得及写盘的待标已读队列与自动备份，退出前补上
+  flushPendingSeen()
   flushBackup()
   stopAll()
 })

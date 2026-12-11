@@ -6,15 +6,14 @@ import SMTPConnection from 'nodemailer/lib/smtp-connection'
 import type Mail from 'nodemailer/lib/mailer'
 import type SMTPTransport from 'nodemailer/lib/smtp-transport'
 import * as socks from 'socks'
-import { app } from 'electron'
-import { existsSync, realpathSync, statSync } from 'fs'
-import { relative, isAbsolute } from 'path'
+import { existsSync } from 'fs'
 import { hostname } from 'os'
 import type { Account, OutgoingMessage } from '../../shared/types'
 import { getAccessToken, invalidateAccessToken } from '../oauth'
 import { getAccount, getSecret } from '../store'
 import { proxyRouteOrDirect } from '../net'
 import { noteContacts } from '../contacts'
+import { isAuthorizedAttachment } from './attachment-guard'
 import { friendlyError, isAuthError, isConnectionError } from './errors'
 import { appendMessage, findSpecialPath, getAttachment, setFlag } from './service'
 
@@ -27,8 +26,9 @@ function ehloName(): string {
 async function createTransport(account: Account, password?: string) {
   const user = account.auth.user || account.email
   let auth: SMTPTransport.Options['auth']
+  let accessToken: string | undefined
   if (account.auth.type === 'oauth2') {
-    const accessToken = await getAccessToken(account.id, account.auth.oauthProvider!)
+    accessToken = await getAccessToken(account.id, account.auth.oauthProvider!)
     auth = { type: 'OAuth2', user, accessToken }
   } else {
     const pass = password ?? (getSecret(account.id) as { password?: string } | undefined)?.password
@@ -59,12 +59,12 @@ async function createTransport(account: Account, password?: string) {
   if (route?.startsWith('socks5:')) {
     transporter.set('proxy_socks_module', socks)
   }
-  return transporter
+  return { transporter, accessToken }
 }
 
 export async function testSmtp(account: Account, password?: string): Promise<void> {
   try {
-    const t = await createTransport(account, password)
+    const { transporter: t } = await createTransport(account, password)
     await t.verify()
     t.close()
   } catch (err) {
@@ -78,6 +78,7 @@ export async function testSmtp(account: Account, password?: string): Promise<voi
 
 interface Warm {
   conn?: SMTPConnection
+  accessToken?: string
   /** 连好并登录成功是 true */
   ready: Promise<boolean>
   dead: boolean
@@ -101,7 +102,8 @@ export function warmSmtp(account: Account): void {
   dropWarm(account.id)
   const w: Warm = { dead: false, ready: Promise.resolve(false) }
   w.ready = (async (): Promise<boolean> => {
-    const t = await createTransport(account)
+    const { transporter: t, accessToken } = await createTransport(account)
+    w.accessToken = accessToken
     // 代理的接法在 nodemailer 内部：发信前它把「怎么取到一条通到服务器的线路」放在这两个位置之一
     const inner = (t as unknown as { transporter: { options: SMTPConnection.Options; getSocket: SocketGetter; getAuth(a: object): unknown } }).transporter
     const own = (t as unknown as { getSocket?: SocketGetter | false }).getSocket
@@ -146,7 +148,12 @@ export function warmSmtp(account: Account): void {
 type SocketGetter = (options: unknown, cb: (err: Error | null, socketOptions?: Record<string, unknown> | false) => void) => void
 
 /** 有提前连好、现在还活着的连接就用它发，返回 true；没有就返回 false，由调用方照老办法发 */
-async function sendWarm(account: Account, envelope: { from: string | false; to: string[] }, raw: Buffer): Promise<boolean> {
+async function sendWarm(
+  account: Account,
+  envelope: { from: string | false; to: string[] },
+  raw: Buffer,
+  onToken?: (token?: string) => void
+): Promise<boolean> {
   const w = warm.get(account.id)
   if (!w) return false
   warm.delete(account.id)
@@ -160,6 +167,7 @@ async function sendWarm(account: Account, envelope: { from: string | false; to: 
     }
     return false
   }
+  onToken?.(w.accessToken)
   try {
     await new Promise<void>((resolve, reject) => {
       conn.once('error', reject)
@@ -197,21 +205,11 @@ function sendError(err: unknown, account: Account): Error {
  * draft：存草稿用——没有收件人也行；附件找不到就跳过而不是报错；加上草稿的编号和每个版本独有的 Message-ID
  */
 /**
- * 附件路径是界面传来的，主进程再把一道关：只发普通文件，并且不能是 Bluebird 自己数据文件夹里的东西
- * （那里有账号密钥、登录凭据；日志和诊断文件除外）。万一界面被恶意邮件内容攻破，也没法借「发邮件」把这些文件带出去
+ * 附件路径是界面传来的，主进程再把一道关：必须是通过系统文件框、原生拖放或本机既有草稿登记过的普通文件，
+ * 且不能是 Bluebird 自己数据文件夹里的凭据/配置文件。万一界面被恶意内容攻破，也没法借「发邮件」把本机文件带出去
  */
 function attachableFile(p: string): boolean {
-  try {
-    if (!statSync(p).isFile()) return false
-    const real = realpathSync(p)
-    const data = realpathSync(app.getPath('userData'))
-    const rel = relative(data.toLowerCase(), real.toLowerCase())
-    if (rel.startsWith('..') || isAbsolute(rel)) return true
-    // 数据文件夹里只放行日志、诊断这类本来就是给人看的文件（方便把日志发给别人帮忙排查）
-    return /\.(log|txt|zip)$/.test(rel)
-  } catch {
-    return false
-  }
+  return isAuthorizedAttachment(p)
 }
 
 export async function buildRaw(
@@ -233,7 +231,7 @@ export async function buildRaw(
       }
       if (!attachableFile(a.path)) {
         if (draft) continue
-        throw new Error(`附件「${a.filename}」不能发送：它不是普通文件，或者在 Bluebird 自己的数据文件夹里`)
+        throw new Error(`附件「${a.filename}」不能发送：未通过文件选择/拖放授权，或位于受保护的数据目录内`)
       }
       attachments.push({ filename: a.filename, path: a.path })
     } else if (a.fromMessage) {
@@ -306,10 +304,13 @@ export async function sendMessage(
 
   const { envelope, raw } = await buildRaw(account, msg)
 
+  let lastUsedToken: string | undefined
   const send = async (): Promise<void> => {
+    lastUsedToken = undefined
     // 撤销倒计时里已经提前连好的话，直接用那条连接发
-    if (await sendWarm(account, envelope, raw)) return
-    const t = await createTransport(account)
+    if (await sendWarm(account, envelope, raw, (tok) => { lastUsedToken = tok })) return
+    const { transporter: t, accessToken } = await createTransport(account)
+    lastUsedToken = accessToken
     try {
       await t.sendMail({ envelope, raw })
     } finally {
@@ -320,8 +321,8 @@ export async function sendMessage(
   try {
     await send()
   } catch (err) {
-    if (account.auth.type === 'oauth2' && isAuthError(err)) {
-      invalidateAccessToken(account.id)
+    if (account.auth.type === 'oauth2' && isAuthError(err) && lastUsedToken) {
+      invalidateAccessToken(account.id, lastUsedToken)
       try {
         await send()
       } catch (err2) {

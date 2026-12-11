@@ -13,7 +13,7 @@ import {
   setSecret,
   upsertAccount
 } from './store'
-import { dropClient, stopWatcher, testImap } from './mail/imap'
+import { dropClient, forgetWatcherState, stopWatcher, testImap } from './mail/imap'
 import { testSmtp } from './mail/smtp'
 import { forgetAccount } from './mail/service'
 
@@ -141,12 +141,16 @@ export async function updateAccount(id: string, patch: AccountPatch): Promise<Ac
     if (patch.password) setSecret(id, { kind: 'password', password: patch.password })
   }
   upsertAccount(next)
+  if (patch.imap && (patch.imap.host !== account.imap.host || patch.imap.port !== account.imap.port)) {
+    forgetWatcherState(id)
+  }
   dropClient(id)
   return next
 }
 
 export function removeAccount(id: string): void {
   stopWatcher(id)
+  forgetWatcherState(id)
   dropClient(id)
   forgetAccount(id)
   removeFromStore(id)

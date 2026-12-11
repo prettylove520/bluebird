@@ -11,18 +11,20 @@ function parseText<T>(text: string): T {
   return value
 }
 
-/** 读文件内容。文件被杀毒软件之类短暂占用时等一下再试，实在读不到返回 undefined */
+/** 读文件内容。文件被杀毒软件之类短暂占用时短退避重试，实在读不到返回 undefined */
 function readText(path: string): string | undefined {
-  for (let i = 0; i < 4; i++) {
+  const waits = [30, 60, 100]
+  for (let i = 0; i <= waits.length; i++) {
     try {
       return readFileSync(path, 'utf8')
     } catch (err) {
-      if (i === 3) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined
+      if (i === waits.length) {
         console.error(`读不到 ${path}`, err)
         return undefined
       }
-      // 同步等 150 毫秒
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150)
+      // 同步短退避，降低主进程事件循环阻塞
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waits[i])
     }
   }
   return undefined

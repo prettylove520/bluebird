@@ -6,7 +6,7 @@ import { createServer, type Server } from 'http'
 import type { AddressInfo } from 'net'
 import type { OAuthProvider } from '../shared/types'
 import { httpFetch } from './net'
-import { getSecret, getSettings, setSecret, type OAuthSecret } from './store'
+import { getGoogleClientSecret, getSecret, getSettings, setSecret, type OAuthSecret } from './store'
 
 interface ProviderConfig {
   authUrl: string
@@ -44,7 +44,7 @@ function clientCredentials(provider: OAuthProvider): { clientId: string; clientS
   const o = getSettings().oauth
   if (provider === 'google') {
     if (!o.googleClientId) throw new Error('还没有填写 Google Client ID，请先到「设置」里填写')
-    return { clientId: o.googleClientId, clientSecret: o.googleClientSecret || undefined }
+    return { clientId: o.googleClientId, clientSecret: getGoogleClientSecret() || undefined }
   }
   if (!o.microsoftClientId) throw new Error('还没有填写 Microsoft Client ID，请先到「设置」里填写')
   return { clientId: o.microsoftClientId }
@@ -235,6 +235,13 @@ export async function getAccessToken(accountId: string, provider: OAuthProvider)
     if (clientSecret) body.client_secret = clientSecret
     if (provider === 'microsoft') body.scope = PROVIDERS.microsoft.scope
     const tok = await postToken(provider, body)
+    // 刷新期间如果账号已被删除、登录方式被改或重新登录换了新授权，绝不能写回旧令牌覆盖
+    const latest = getSecret(accountId)
+    if (!latest || latest.kind !== 'oauth2') throw new Error('账号登录信息已失效或被删除，请重新登录')
+    if (latest.refreshToken !== s.refreshToken) {
+      if (latest.accessToken && latest.expires - Date.now() > 60 * 1000) return latest.accessToken
+      throw new Error('账号授权刚已更新，请重试')
+    }
     setSecret(accountId, {
       kind: 'oauth2',
       // 微软每次会换一个新的刷新令牌，Google 一般不返回
@@ -253,8 +260,11 @@ export async function getAccessToken(accountId: string, provider: OAuthProvider)
   }
 }
 
-/** 令牌被服务器拒绝时，强制让下次重新刷新 */
-export function invalidateAccessToken(accountId: string): void {
+/** 令牌被服务器拒绝时，仅当传入了确切的失效令牌且当前保存的仍是该令牌时才作废，避免并发连接误作废新令牌 */
+export function invalidateAccessToken(accountId: string, failedToken: string): void {
+  if (!failedToken) return
   const s = getSecret(accountId)
-  if (s && s.kind === 'oauth2') setSecret(accountId, { ...s, expires: 0 })
+  if (!s || s.kind !== 'oauth2') return
+  if (s.accessToken !== failedToken) return
+  setSecret(accountId, { ...s, expires: 0 })
 }

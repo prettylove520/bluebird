@@ -1846,7 +1846,7 @@ export default function App() {
 
   const printMail = (d: MessageDetail, pdf: boolean): void => {
     api
-      .printMail(buildPrintDocument(d, remoteAllowed.current), pdf, d.subject || '邮件')
+      .printMail(buildPrintDocument(d, remoteAllowed.current), pdf, d.subject || '邮件', remoteAllowed.current)
       .then((done) => pdf && done && notify('已保存为 PDF'))
       .catch((err) => notify((err as Error).message, 'error'))
   }

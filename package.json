@@ -1,7 +1,7 @@
 {
   "name": "bluebird-mail",
   "productName": "Bluebird",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "description": "Windows 桌面邮件客户端（支持 QQ/163/Gmail/Outlook 等）",
   "main": "./out/main/index.js",
   "author": "Bluebird",
@@ -15,6 +15,7 @@
     "dist:win": "electron-vite build && electron-builder --win --publish never"
   },
   "dependencies": {
+    "dompurify": "^3.5.1",
     "electron-updater": "^6.3.9",
     "imapflow": "^1.0.170",
     "mailparser": "^3.7.2",

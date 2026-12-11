@@ -293,6 +293,11 @@ export function Composer(props: Props) {
     const url = (linkInput || '').trim()
     setLinkInput(null)
     if (!url || url === 'https://') return
+    if (!/^(https?:\/\/\S+|mailto:[^\s@]+@[^\s@]+)$/i.test(url)) {
+      setError('链接地址必须以 https://、http:// 或有效的 mailto: 邮箱开头')
+      return
+    }
+    setError(null)
     const ed = editorRef.current
     ed?.focus()
     const sel = window.getSelection()

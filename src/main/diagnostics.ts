@@ -28,6 +28,9 @@ export function redact(text: string): string {
   return text
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [已隐去]')
     .replace(/\b(access_token|refresh_token|id_token|client_secret|password|passwd|token|api[_-]?key|auth_key|secret)(["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi, '$1$2[已隐去]')
+    .replace(/([?&]code=)[^&\s"'#]+/gi, '$1[已隐去]')
+    .replace(/\bGOCSPX-[A-Za-z0-9_-]{12,}/g, '[已隐去]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[已隐去]')
     .replace(/\bya29\.[A-Za-z0-9._-]+/g, '[已隐去]')
     .replace(/\b1\/\/[A-Za-z0-9._-]{20,}/g, '[已隐去]')
     .replace(/\b(sk|pk|rk)-[A-Za-z0-9_-]{16,}/g, '[已隐去]')

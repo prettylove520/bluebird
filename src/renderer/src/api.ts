@@ -126,7 +126,7 @@ export const api = {
   deleteFolder: (accountId: string, path: string, expectedTotal: number) => call<Folder[]>('deleteFolder', accountId, path, expectedTotal),
   previewTheme: (theme: string | null) => call<boolean>('previewTheme', theme),
   exportMail: (accountId: string, folder: string, uid: number, name: string) => call<boolean>('exportMail', accountId, folder, uid, name),
-  printMail: (html: string, pdf: boolean, name: string) => call<boolean>('printMail', html, pdf, name),
+  printMail: (html: string, pdf: boolean, name: string, allowRemote = false) => call<boolean>('printMail', html, pdf, name, allowRemote),
   copyText: (text: string) => call<boolean>('copyText', text),
   searchAll: (accountId: string, q: string) => call<MessagePage>('searchAll', accountId, q),
   /** 在本机缓存里搜（folder 传空字符串是搜所有文件夹）；不连服务器，马上返回 */

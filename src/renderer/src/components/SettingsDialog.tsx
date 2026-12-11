@@ -885,12 +885,34 @@ export function SettingsDialog(props: Props) {
                 </label>
                 <label className="form-row">
                   <span>Client Secret</span>
-                  <input
-                    type="password"
-                    value={draft.oauth.googleClientSecret}
-                    onChange={(e) => setDraft({ ...draft, oauth: { ...draft.oauth, googleClientSecret: e.target.value.trim() } })}
-                    placeholder="桌面应用类型的密钥"
-                  />
+                  <div style={{ display: 'flex', gap: 8, flex: 1 }}>
+                    <input
+                      type="password"
+                      style={{ flex: 1 }}
+                      value={draft.oauth.googleClientSecret}
+                      onChange={(e) => setDraft({ ...draft, oauth: { ...draft.oauth, googleClientSecret: e.target.value.trim() } })}
+                      placeholder={
+                        draft.oauth.hasGoogleClientSecret
+                          ? `已加密保存${draft.oauth.googleClientSecretTail ? `（末四位 ${draft.oauth.googleClientSecretTail}）` : ''}，留空保持不变`
+                          : '桌面应用类型的密钥（系统加密保存）'
+                      }
+                      autoComplete="off"
+                    />
+                    {draft.oauth.hasGoogleClientSecret && !draft.oauth.googleClientSecret && (
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        onClick={() =>
+                          setDraft({
+                            ...draft,
+                            oauth: { ...draft.oauth, googleClientSecret: '', hasGoogleClientSecret: false, googleClientSecretTail: '' }
+                          })
+                        }
+                      >
+                        清除
+                      </button>
+                    )}
+                  </div>
                 </label>
                 <h3>Microsoft（Outlook / Hotmail）</h3>
                 <label className="form-row">

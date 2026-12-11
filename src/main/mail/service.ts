@@ -22,7 +22,21 @@ import { getData } from '../userdata'
 import { app } from 'electron'
 import { join } from 'path'
 import { readJsonSafe, writeJsonSafe } from '../jsonfile'
-import { allCachedLists, getCachedFolders, getCachedList, loadPreviews, savePreviews } from '../cache'
+import { allCachedLists, getCachedFolders, getCachedList, getFolderUidValidity, loadPreviews, savePreviews, syncFolderUidValidity } from '../cache'
+
+function mailboxValidity(client: ImapFlow): string {
+  const mb = client.mailbox
+  return mb && typeof mb === 'object' && mb.uidValidity != null ? String(mb.uidValidity) : ''
+}
+
+/** 同步文件夹最新的 UIDVALIDITY；一旦变化，立即失效该文件夹的磁盘/内存缓存与待同步已读队列 */
+export function handleFolderUidValidity(accountId: string, folder: string, validity: string): boolean {
+  if (!validity) return false
+  if (!syncFolderUidValidity(accountId, folder, validity)) return false
+  console.warn(`[同步] ${accountId.slice(0, 8)} ${folder} 的 UIDVALIDITY 已变更，清理旧缓存与待同步已读记录`)
+  forgetFolder(accountId, folder)
+  return true
+}
 
 const PAGE_SIZE = 50
 /** 核对未读时逐封看标记的最大封数 */
@@ -408,15 +422,18 @@ export async function listMessages(
     // 这条连接之前已经打开过这个文件夹的话，它记的邮件总数可能是旧的（服务器只在回应命令时才告诉新数目），
     // 直接拿来算范围会漏掉刚到的邮件。取最新一页前先 NOOP 一下，让服务器把最新的总数报过来
     if (!before) await client.noop().catch(() => undefined)
-    // QQ 等服务器对 NOOP 不一定报新数目：再用 STATUS 问一次真实总数，对不上就把文件夹关掉重新打开，拿到最新状态
+    // QQ 等服务器对 NOOP 不一定报新数目：再用 STATUS 问一次真实总数与 UIDVALIDITY，对不上就把文件夹关掉重新打开，拿到最新状态
     if (!before && client.mailbox) {
       const seen = client.mailbox.exists
-      const real = await client.status(path, { messages: true }).then((r) => r.messages, () => undefined)
-      if (typeof real === 'number' && real !== seen) {
+      const curVal = mailboxValidity(client)
+      const st = await client.status(path, { messages: true, uidValidity: true }).catch(() => undefined)
+      const real = st?.messages
+      const stVal = st?.uidValidity != null ? String(st.uidValidity) : ''
+      if ((typeof real === 'number' && real !== seen) || (stVal && curVal && stVal !== curVal)) {
         try {
           await client.mailboxClose()
           await client.mailboxOpen(path)
-          console.warn(`[列表] ${account.email} ${path}：这条连接记的邮件数过期了（${seen}→服务器实际 ${real}），已重新打开文件夹`)
+          console.warn(`[列表] ${account.email} ${path}：这条连接记的文件夹状态过期了（${seen}→服务器实际 ${real ?? seen}），已重新打开文件夹`)
         } catch {
           /* 重开失败就按原来的数目继续，外层会处理断线 */
         }
@@ -424,13 +441,14 @@ export async function listMessages(
     }
     const mb = client.mailbox
     const exists = mb ? mb.exists : 0
-    const validity = mb && typeof mb === 'object' && 'uidValidity' in mb ? String(mb.uidValidity) : ''
+    const validity = mailboxValidity(client)
+    const validityChanged = handleFolderUidValidity(account.id, path, validity)
     const sig = classifySig()
     const end = before ? Math.min(before - 1, exists) : exists
     if (end < 1) return { messages: [], total: exists, hasMore: false, uidValidity: validity, sig }
     const start = Math.max(1, end - PAGE_SIZE + 1)
     let messages: MessageSummary[] | null = null
-    if (!before && known?.messages.length && validity && known.uidValidity === validity && known.sig === sig && !noHeaderFetch.has(account.id)) {
+    if (!before && !validityChanged && known?.messages.length && validity && known.uidValidity === validity && known.sig === sig && !noHeaderFetch.has(account.id)) {
       messages = await collectReusing(client, account, path, start, end, known.messages)
     }
     messages ??= await collect(client, account, path, `${start}:${end}`, false)
@@ -867,11 +885,12 @@ export async function deleteFolder(account: Account, path: string, expectedTotal
   return listFolders(account)
 }
 
-/** 文件夹没了（删除或改名）：内存里记着的它的附件、摘要都清掉，免得以后同名的新文件夹里的邮件拿到旧内容 */
+/** 文件夹没了（删除、改名或 UIDVALIDITY 变更）：内存里记着的它的附件、摘要与待标已读都清掉，免得串信或误标 */
 function forgetFolder(accountId: string, path: string): void {
   const prefix = cacheKey(accountId, path, 0).replace(/0$/, '')
   for (const key of [...attachmentCache.keys()]) if (key.startsWith(prefix)) attachmentCache.delete(key)
   for (const key of [...emptyTried]) if (key.startsWith(prefix)) emptyTried.delete(key)
+  cancelPendingSeen(accountId, path)
   ensurePreviews()
   let changed = false
   for (const key of [...previewCache.keys()]) {
@@ -964,18 +983,22 @@ export async function getPreviews(account: Account, folder: string, uids: number
   if (!missing.length) return out
 
   // 摘要是后台慢慢补的，走后台那条连接：一口气要取几十上百封的开头，不能挡着用户打开邮件
-  const raws = await withMailbox(
+  const { raws, changed } = await withMailbox(
     account,
     folder,
     async (client) => {
+      if (handleFolderUidValidity(account.id, folder, mailboxValidity(client))) {
+        return { raws: [] as { uid: number; source: Buffer }[], changed: true }
+      }
       const list: { uid: number; source: Buffer }[] = []
       for await (const m of client.fetch(missing, { uid: true, source: { maxLength: 32768 } }, { uid: true })) {
         if (m.source) list.push({ uid: m.uid, source: m.source })
       }
-      return list
+      return { raws: list, changed: false }
     },
     'bg'
   )
+  if (changed) return {}
 
   for (const r of raws) {
     let snippet = ''
@@ -1008,19 +1031,19 @@ export async function getPreviews(account: Account, folder: string, uids: number
 
 // ---------------- 读信 ----------------
 
-// 最近打开的邮件的附件缓存，保存/转发附件时不用再下载一次
-const attachmentCache = new Map<string, Attachment[]>()
+// 最近打开的邮件的附件缓存，保存/转发附件时不用再下载一次（附带 uidValidity 防串信）
+const attachmentCache = new Map<string, { uidValidity: string; atts: Attachment[] }>()
 const cacheKey = (accountId: string, folder: string, uid: number): string => `${accountId}|${folder}|${uid}`
 
 // 附件都放在内存里，除了限制封数，还要限制总大小，免得连着打开几封带大附件的邮件就占掉几百兆
 const ATTACHMENT_CACHE_BYTES = 120 * 1024 * 1024
 
-function remember(key: string, atts: Attachment[]): void {
+function remember(key: string, atts: Attachment[], uidValidity = ''): void {
   attachmentCache.delete(key)
-  attachmentCache.set(key, atts)
+  attachmentCache.set(key, { uidValidity, atts })
   const bytes = (): number => {
     let n = 0
-    for (const list of attachmentCache.values()) for (const a of list) n += a.size || a.content?.length || 0
+    for (const entry of attachmentCache.values()) for (const a of entry.atts) n += a.size || a.content?.length || 0
     return n
   }
   // 最新打开的那一封始终保留
@@ -1037,7 +1060,8 @@ function addrs(v?: AddressObject | AddressObject[]): Address[] {
   return arr.flatMap((o) => o.value.map((a) => ({ name: a.name || '', address: a.address || '' })))
 }
 
-const REMOTE_IMG = /<img[^>]+src\s*=\s*["']?\s*(https?:)?\/\/|url\(\s*["']?\s*(https?:)?\/\/|background\s*=\s*["']?\s*https?:/i
+const REMOTE_IMG =
+  /<(?:img|source|input|iframe)\b[^<>]{0,2048}(?:\bsrc|\bsrcset)\s*=\s*["']?\s*(?:https?:)?\/\/|<video\b[^<>]{0,2048}\bposter\s*=\s*["']?\s*(?:https?:)?\/\/|<link\b[^<>]{0,2048}\bhref\s*=\s*["']?\s*(?:https?:)?\/\/|\b(?:url|(?:-[a-z0-9-]+-)?image-set)\s*\(\s*["']?\s*(?:https?:)?\/\/|@import\s+(?:url\s*\(\s*)?["']?\s*(?:https?:)?\/\/|\bbackground\s*=\s*["']?\s*(?:https?:)?\/\//i
 
 /** 把真正的附件挑出来（排除正文里内嵌显示的图片） */
 function visibleAttachments(parsed: ParsedMail): AttachmentInfo[] {
@@ -1062,26 +1086,30 @@ export async function getMessage(
   markSeen = true,
   opts: { lane?: Lane; maxSize?: number } = {}
 ): Promise<MessageDetail> {
-  const { source, flags } = await withMailbox(
+  const { source, flags, uidValidity } = await withMailbox(
     account,
     folder,
     async (client) => {
+      const validity = mailboxValidity(client)
+      if (handleFolderUidValidity(account.id, folder, validity)) {
+        throw new Error('该文件夹的邮件索引已更新，请刷新列表后重新打开')
+      }
       if (opts.maxSize) {
         const meta = await client.fetchOne(String(uid), { uid: true, size: true }, { uid: true })
         if (meta && meta.size && meta.size > opts.maxSize) throw new Error('邮件太大，不提前取')
       }
       const msg = await client.fetchOne(String(uid), { uid: true, flags: true, source: true }, { uid: true })
       if (!msg || !msg.source) throw new Error('这封邮件已经不存在了（可能已在别处被删除或移动）')
-      return { source: msg.source, flags: msg.flags }
+      return { source: msg.source, flags: msg.flags, uidValidity: validity }
     },
     opts.lane ?? 'main'
   )
   // 已读标记不用等：正文取回来就先给界面，标记在后面悄悄补上（少一次和服务器来回）
-  if (markSeen && !flags?.has('\\Seen')) markSeenSoon(account, folder, uid)
+  if (markSeen && !flags?.has('\\Seen')) markSeenSoon(account, folder, uid, uidValidity)
 
   // mailparser 默认会把正文里 cid: 引用的内嵌图片替换成 data: 地址
   const parsed = await simpleParser(source)
-  remember(cacheKey(account.id, folder, uid), parsed.attachments)
+  remember(cacheKey(account.id, folder, uid), parsed.attachments, uidValidity)
 
   const html = typeof parsed.html === 'string' ? parsed.html : undefined
   const refs = parsed.references ? (Array.isArray(parsed.references) ? parsed.references : [parsed.references]) : []
@@ -1095,6 +1123,7 @@ export async function getMessage(
     uid,
     accountId: account.id,
     folder,
+    uidValidity: uidValidity || undefined,
     subject: parsed.subject || '',
     from: addrs(parsed.from),
     to: addrs(parsed.to),
@@ -1140,24 +1169,33 @@ function unsubscribeInfo(parsed: ParsedMail): { url?: string; mailto?: string; o
 /** 取邮件原文（.eml 的内容），不改变已读状态 */
 export async function getRawMessage(account: Account, folder: string, uid: number): Promise<Buffer> {
   return withMailbox(account, folder, async (client) => {
+    if (handleFolderUidValidity(account.id, folder, mailboxValidity(client))) {
+      throw new Error('该文件夹的邮件索引已更新，请刷新列表后重试')
+    }
     const msg = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true })
     if (!msg || !msg.source) throw new Error('这封邮件已经不存在了（可能已在别处被删除或移动）')
     return msg.source
   })
 }
 
-/** 取附件内容；缓存里没有就重新下载这封邮件 */
+/** 取附件内容；缓存里没有或 UIDVALIDITY 已变化就重新下载这封邮件 */
 export async function getAttachment(account: Account, folder: string, uid: number, index: number): Promise<Attachment> {
   const key = cacheKey(account.id, folder, uid)
-  let atts = attachmentCache.get(key)
+  const knownValidity = getFolderUidValidity(account.id, folder)
+  const hit = attachmentCache.get(key)
+  let atts = hit && (!knownValidity || hit.uidValidity === knownValidity) ? hit.atts : undefined
   if (!atts) {
-    const source = await withMailbox(account, folder, async (client) => {
+    const { source, uidValidity } = await withMailbox(account, folder, async (client) => {
+      const validity = mailboxValidity(client)
+      if (handleFolderUidValidity(account.id, folder, validity)) {
+        throw new Error('该文件夹的邮件索引已更新，请刷新列表后重试')
+      }
       const msg = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true })
       if (!msg || !msg.source) throw new Error('这封邮件已经不存在了')
-      return msg.source
+      return { source: msg.source, uidValidity: validity }
     })
     atts = (await simpleParser(source)).attachments
-    remember(key, atts)
+    remember(key, atts, uidValidity)
   }
   const att = atts[index]
   if (!att) throw new Error('找不到这个附件')
@@ -1217,6 +1255,8 @@ export async function setFlag(
   flag: 'seen' | 'flagged' | 'answered',
   value: boolean
 ): Promise<void> {
+  // 用户或定时逻辑显式改动已读状态时，先取消同 UID 的后台标已读重试，避免重试把刚标为未读的邮件又覆盖回已读
+  if (flag === 'seen') cancelPendingSeen(account.id, folder, uids)
   const imapFlag = flag === 'seen' ? '\\Seen' : flag === 'flagged' ? '\\Flagged' : '\\Answered'
   await withMailbox(account, folder, async (client) => {
     for (const range of chunks(uids)) {
@@ -1230,53 +1270,160 @@ export async function setFlag(
 }
 
 // 打开邮件时的「标为已读」是后台悄悄发给服务器的。代理一抖就可能没发成，邮件在服务器上仍是未读，
-// 下次刷新列表就又变回「新」。所以：没发成的自动重试几次；重试期间本机先记住「这封已读」，列表里不会变回未读
-const pendingSeen = new Map<string, Set<number>>()
+// 下次刷新列表就又变回「新」。所以：没发成的自动重试几次；重试期间本机先记住「这封已读」，列表里不会变回未读；
+// 同时绑定 UIDVALIDITY 且支持被用户手动「标为未读」立即取消，绝不串信或覆盖用户操作。
+interface PendingSeenEntry {
+  token: number
+  timer?: NodeJS.Timeout
+  /** 是否已经启动向服务器发送的流程（启动加载时先置 false，等延迟恢复时再发） */
+  started: boolean
+}
+interface PendingSeenBucket {
+  uidValidity: string
+  entries: Map<number, PendingSeenEntry>
+}
+const pendingSeen = new Map<string, PendingSeenBucket>()
+let nextSeenToken = 1
+let pendingSeenLoaded = false
 const seenKey = (accountId: string, folder: string): string => `${accountId}|${folder}`
 // 还没告诉服务器的「已读」也记在磁盘上：程序在重试期间被关掉的话，下次启动接着发
 const pendingSeenFile = (): string => join(app.getPath('userData'), 'pending-seen.json')
-function savePendingSeen(): void {
+type SavedPendingSeen = Record<string, number[] | { uidValidity?: string; uids: number[] }>
+
+let pendingSeenTimer: NodeJS.Timeout | undefined
+
+function persistPendingSeenNow(): void {
+  if (pendingSeenTimer) {
+    clearTimeout(pendingSeenTimer)
+    pendingSeenTimer = undefined
+  }
   try {
-    const out: Record<string, number[]> = {}
-    for (const [k, set] of pendingSeen) if (set.size) out[k] = [...set]
+    const out: Record<string, { uidValidity?: string; uids: number[] }> = {}
+    for (const [k, bucket] of pendingSeen) {
+      if (bucket.entries.size) {
+        out[k] = {
+          ...(bucket.uidValidity ? { uidValidity: bucket.uidValidity } : {}),
+          uids: [...bucket.entries.keys()]
+        }
+      }
+    }
     writeJsonSafe(pendingSeenFile(), out)
   } catch {
     // 记不下来不要紧，只是关掉程序后不会接着重试
   }
 }
 
-/** 启动时调用：上次没来得及告诉服务器的「已读」接着发 */
-export function resumePendingSeen(find: (accountId: string) => Account | undefined): void {
-  const saved = readJsonSafe<Record<string, number[]>>(pendingSeenFile(), {})
-  for (const [k, uids] of Object.entries(saved)) {
-    const cut = k.indexOf('|')
-    const account = find(k.slice(0, cut))
-    if (!account || !Array.isArray(uids)) continue
-    for (const uid of uids.slice(0, 200)) if (Number.isInteger(uid)) markSeenSoon(account, k.slice(cut + 1), uid)
-  }
-  savePendingSeen()
+/** 连续快速翻信时合并多次 fsyncSync，300ms 后批量落盘；退出前由 flushPendingSeen 同步刷盘 */
+function savePendingSeen(): void {
+  if (pendingSeenTimer) return
+  pendingSeenTimer = setTimeout(persistPendingSeenNow, 300)
 }
 
-export function markSeenSoon(account: Account, folder: string, uid: number): void {
+export function flushPendingSeen(): void {
+  if (pendingSeenTimer) persistPendingSeenNow()
+}
+
+/** 启动早期（watchAll 之前）同步把磁盘队列载入内存：确保启动后任意手动标未读或 UIDVALIDITY 变更都能即时取消旧条目 */
+export function initPendingSeen(find: (accountId: string) => Account | undefined): void {
+  if (pendingSeenLoaded) return
+  pendingSeenLoaded = true
+  const saved = readJsonSafe<SavedPendingSeen>(pendingSeenFile(), {})
+  let pruned = false
+  for (const [k, raw] of Object.entries(saved)) {
+    const cut = k.indexOf('|')
+    if (cut < 0) {
+      pruned = true
+      continue
+    }
+    const accountId = k.slice(0, cut)
+    const folder = k.slice(cut + 1)
+    if (!find(accountId)) {
+      pruned = true
+      continue
+    }
+    const uids = Array.isArray(raw) ? raw : Array.isArray(raw?.uids) ? raw.uids : []
+    const savedValidity = Array.isArray(raw) ? '' : typeof raw?.uidValidity === 'string' ? raw.uidValidity : ''
+    const knownValidity = getFolderUidValidity(accountId, folder) || ''
+    // 磁盘里已知当前 UIDVALIDITY 且与旧队列不符（或老格式无 uidValidity）直接丢弃，绝不倒灌
+    if (knownValidity && savedValidity !== knownValidity) {
+      pruned = true
+      continue
+    }
+    const validUids = uids.slice(0, 200).filter((u) => Number.isInteger(u))
+    if (!validUids.length) {
+      pruned = true
+      continue
+    }
+    const entries = new Map<number, PendingSeenEntry>()
+    for (const uid of validUids) entries.set(uid, { token: nextSeenToken++, started: false })
+    pendingSeen.set(seenKey(accountId, folder), { uidValidity: savedValidity || knownValidity, entries })
+  }
+  if (pruned) savePendingSeen()
+}
+
+/** 取消指定文件夹（或指定 UID 列表）的后台待标已读重试 */
+export function cancelPendingSeen(accountId: string, folder: string, uids?: Uids): void {
+  const key = seenKey(accountId, folder)
+  const bucket = pendingSeen.get(key)
+  if (!bucket) return
+  let changed = false
+  if (uids === undefined) {
+    for (const entry of bucket.entries.values()) {
+      if (entry.timer) clearTimeout(entry.timer)
+    }
+    bucket.entries.clear()
+    pendingSeen.delete(key)
+    changed = true
+  } else {
+    const list = Array.isArray(uids) ? uids : [uids]
+    for (const uid of list) {
+      const entry = bucket.entries.get(uid)
+      if (!entry) continue
+      if (entry.timer) clearTimeout(entry.timer)
+      bucket.entries.delete(uid)
+      changed = true
+    }
+    if (!bucket.entries.size) pendingSeen.delete(key)
+  }
+  if (changed) savePendingSeen()
+}
+
+function launchPendingSeen(account: Account, folder: string, uid: number, expectedValidity: string, entry: PendingSeenEntry): void {
   const key = seenKey(account.id, folder)
-  const set = pendingSeen.get(key) ?? new Set<number>()
-  set.add(uid)
-  pendingSeen.set(key, set)
-  savePendingSeen()
+  const token = entry.token
+  entry.started = true
+  const isAlive = (): boolean => pendingSeen.get(key)?.entries.get(uid)?.token === token
+  const cleanup = (): void => {
+    const cur = pendingSeen.get(key)
+    if (!cur || cur.entries.get(uid)?.token !== token) return
+    if (entry.timer) clearTimeout(entry.timer)
+    cur.entries.delete(uid)
+    if (!cur.entries.size) pendingSeen.delete(key)
+    savePendingSeen()
+  }
+
   const delays = [3000, 10000, 30000, 90000]
   const attempt = (n: number): void => {
-    setFlag(account, folder, uid, 'seen', true).then(
-      () => {
-        set.delete(uid)
-        if (!set.size) pendingSeen.delete(key)
-        savePendingSeen()
-      },
+    entry.timer = undefined
+    if (!isAlive()) return
+    withMailbox(account, folder, async (client) => {
+      const curValidity = mailboxValidity(client)
+      handleFolderUidValidity(account.id, folder, curValidity)
+      if (expectedValidity && curValidity && curValidity !== expectedValidity) {
+        // 服务端 UIDVALIDITY 已变更：放弃过期的标已读，绝不误标无辜新邮件
+        return
+      }
+      if (!isAlive()) return
+      const ok = await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true })
+      if (!ok) lostConnection(client)
+    }).then(
+      () => cleanup(),
       (err) => {
-        if (n < delays.length) setTimeout(() => attempt(n + 1), delays[n])
-        else {
-          set.delete(uid)
-          if (!set.size) pendingSeen.delete(key)
-          savePendingSeen()
+        if (!isAlive()) return
+        if (n < delays.length) {
+          entry.timer = setTimeout(() => attempt(n + 1), delays[n])
+        } else {
+          cleanup()
           console.warn(`[已读] ${account.email} ${folder} 的一封邮件（uid ${uid}）标已读失败，服务器上仍是未读：${(err as Error).message}`)
         }
       }
@@ -1285,15 +1432,66 @@ export function markSeenSoon(account: Account, folder: string, uid: number): voi
   attempt(0)
 }
 
+/** 延迟调用：对启动时载入内存、且期间未被取消或失效的待标已读条目发起网络重试（绝不重新读盘倒灌） */
+export function resumePendingSeen(find: (accountId: string) => Account | undefined): void {
+  initPendingSeen(find)
+  for (const [k, bucket] of [...pendingSeen.entries()]) {
+    const cut = k.indexOf('|')
+    if (cut < 0) continue
+    const accountId = k.slice(0, cut)
+    const folder = k.slice(cut + 1)
+    const account = find(accountId)
+    if (!account) {
+      cancelPendingSeen(accountId, folder)
+      continue
+    }
+    const knownValidity = getFolderUidValidity(accountId, folder) || ''
+    if (knownValidity && bucket.uidValidity && bucket.uidValidity !== knownValidity) {
+      cancelPendingSeen(accountId, folder)
+      continue
+    }
+    for (const [uid, entry] of [...bucket.entries.entries()]) {
+      if (!entry.started) launchPendingSeen(account, folder, uid, bucket.uidValidity || knownValidity, entry)
+    }
+  }
+}
+
+export function markSeenSoon(account: Account, folder: string, uid: number, uidValidity?: string): void {
+  const key = seenKey(account.id, folder)
+  const knownValidity = getFolderUidValidity(account.id, folder) || ''
+  // 传入的 uidValidity 已落后于当前已知 UIDVALIDITY：直接丢弃，禁止销毁现有新队列
+  if (uidValidity && knownValidity && uidValidity !== knownValidity) return
+  const expectedValidity = uidValidity || knownValidity
+  let bucket = pendingSeen.get(key)
+  if (bucket && bucket.uidValidity && expectedValidity && bucket.uidValidity !== expectedValidity) {
+    cancelPendingSeen(account.id, folder)
+    bucket = undefined
+  }
+  if (!bucket) {
+    bucket = { uidValidity: expectedValidity, entries: new Map() }
+    pendingSeen.set(key, bucket)
+  } else if (!bucket.uidValidity && expectedValidity) {
+    bucket.uidValidity = expectedValidity
+  }
+  const prev = bucket.entries.get(uid)
+  if (prev?.timer) clearTimeout(prev.timer)
+  const entry: PendingSeenEntry = { token: nextSeenToken++, started: true }
+  bucket.entries.set(uid, entry)
+  savePendingSeen()
+  launchPendingSeen(account, folder, uid, expectedValidity, entry)
+}
+
 /** 列表里把「已经读了、只是还没告诉服务器」的邮件按已读显示 */
-export function applyPendingSeen<T extends { messages: { uid: number; seen: boolean }[] }>(accountId: string, folder: string, page: T): T {
-  const set = pendingSeen.get(seenKey(accountId, folder))
-  if (!set || !set.size || !page?.messages?.length) return page
-  return { ...page, messages: page.messages.map((m) => (set.has(m.uid) && !m.seen ? { ...m, seen: true } : m)) }
+export function applyPendingSeen<T extends { messages: { uid: number; seen: boolean }[]; uidValidity?: string }>(accountId: string, folder: string, page: T): T {
+  const bucket = pendingSeen.get(seenKey(accountId, folder))
+  if (!bucket || !bucket.entries.size || !page?.messages?.length) return page
+  if (page.uidValidity && bucket.uidValidity && page.uidValidity !== bucket.uidValidity) return page
+  return { ...page, messages: page.messages.map((m) => (bucket.entries.has(m.uid) && !m.seen ? { ...m, seen: true } : m)) }
 }
 
 /** 把文件夹里的邮件全部标为已读（seen=true）或全部标为未读（seen=false），返回改动的数量 */
 export async function markAll(account: Account, folder: string, seen: boolean): Promise<number> {
+  cancelPendingSeen(account.id, folder)
   return withMailbox(account, folder, async (client) => {
     const uids = (await client.search({ seen: !seen }, { uid: true })) || []
     for (const range of chunks(uids)) {
@@ -1311,6 +1509,7 @@ export async function emptyFolder(account: Account, folder: string): Promise<num
   const folders = folderCache.get(account.id) ?? (await listFolders(account))
   const use = folders.find((f) => f.path === folder)?.specialUse
   if (use !== 'trash' && use !== 'junk') throw new Error('只能清空「已删除」和「垃圾邮件」文件夹')
+  cancelPendingSeen(account.id, folder)
   return withMailbox(account, folder, async (client) => {
     const uids = (await client.search({ all: true }, { uid: true })) || []
     for (const range of chunks(uids)) {
@@ -1321,6 +1520,7 @@ export async function emptyFolder(account: Account, folder: string): Promise<num
 }
 
 export async function deleteMessage(account: Account, folder: string, uids: Uids): Promise<void> {
+  cancelPendingSeen(account.id, folder, uids)
   const trash = await findSpecial(account, 'trash')
   await withMailbox(account, folder, async (client) => {
     for (const range of chunks(uids)) {
@@ -1336,6 +1536,7 @@ export async function deleteMessage(account: Account, folder: string, uids: Uids
 
 export async function moveMessage(account: Account, folder: string, uids: Uids, target: string): Promise<void> {
   if (target === folder) return
+  cancelPendingSeen(account.id, folder, uids)
   await withMailbox(account, folder, async (client) => {
     for (const range of chunks(uids)) {
       await safeMove(client, range, target)
@@ -1401,6 +1602,9 @@ export function forgetAccount(accountId: string): void {
   folderCache.delete(accountId)
   for (const key of [...attachmentCache.keys()]) {
     if (key.startsWith(accountId + '|')) attachmentCache.delete(key)
+  }
+  for (const key of [...pendingSeen.keys()]) {
+    if (key.startsWith(accountId + '|')) cancelPendingSeen(accountId, key.slice(accountId.length + 1))
   }
   ensurePreviews()
   let changed = false

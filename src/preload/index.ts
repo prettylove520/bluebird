@@ -118,9 +118,38 @@ const api = {
 
 contextBridge.exposeInMainWorld('bluebird', api)
 
-// 拖拽附件时取得文件在电脑上的路径
+// 拖拽附件时取得文件在电脑上的路径：仅认可浏览器原生拖放（isTrusted）产生的文件路径，并同步登记到主进程白名单
+const trustedDropPaths = new Set<string>()
+window.addEventListener(
+  'drop',
+  (e) => {
+    if (!e.isTrusted || !e.dataTransfer?.files?.length) return
+    const paths: string[] = []
+    for (const f of Array.from(e.dataTransfer.files)) {
+      const p = webUtils.getPathForFile(f)
+      if (p) {
+        if (trustedDropPaths.size >= 500) {
+          const oldest = trustedDropPaths.values().next().value
+          if (oldest !== undefined) trustedDropPaths.delete(oldest)
+        }
+        trustedDropPaths.add(p)
+        paths.push(p)
+      }
+    }
+    if (paths.length) ipcRenderer.sendSync('attachment:authorizeDrop', paths)
+  },
+  true
+)
+
 contextBridge.exposeInMainWorld('bluebirdFiles', {
-  pathFor: (file: File): string => webUtils.getPathForFile(file)
+  pathFor: (file: File): string => {
+    try {
+      const p = webUtils.getPathForFile(file)
+      return p && trustedDropPaths.has(p) ? p : ''
+    } catch {
+      return ''
+    }
+  }
 })
 
 export type RawApi = typeof api
