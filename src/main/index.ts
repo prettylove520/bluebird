@@ -55,15 +55,18 @@ import { checkForUpdate, checkIfStale, downloadUpdate, initUpdater, installUpdat
 import { allowPath, BACKUP_FILE, backupInfo, backupMeta, detectBackup, disableBackup, enableBackup, flushBackup, initBackup, restoreBackup, writeBackup } from './backup'
 import { ICON_PNG_BASE64 } from './icon'
 import { dropClient, forgetWatcherState, isConnecting, kickWatchers, startWatcher, stopAll, stopWatcher } from './mail/imap'
+import { decodeTextBuffer } from './mail/bodystructure'
 import {
   archiveMessage,
   deleteMessage,
-  getAttachment,
+  getAttachmentBuffer,
+  getAttachmentMeta,
   getMessage,
   PREFETCH_MAX_BYTES,
   getPreviews,
-  getRawMessage,
   resetMemoryCaches,
+  saveAttachmentToFile,
+  saveRawMessageToFile,
   searchEverywhere,
   warmContacts,
   scanContacts,
@@ -91,7 +94,7 @@ import {
   summarizeUids,
   handleFolderUidValidity
 } from './mail/service'
-import { sendMessage, warmSmtp } from './mail/smtp'
+import { dropAllWarm, dropWarm, sendMessage, warmSmtp } from './mail/smtp'
 import { assertAttachmentsAuthorized, authorizeAttachmentPath, isAuthorizedAttachment, seedAuthorizedAttachments } from './mail/attachment-guard'
 import { applyRules, cleanRules, runOnInbox } from './rules'
 
@@ -796,7 +799,9 @@ for (const [net, bits] of [
   ['169.254.0.0', 16],
   ['172.16.0.0', 12],
   ['192.168.0.0', 16],
-  ['198.18.0.0', 15]
+  ['198.18.0.0', 15],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4]
 ] as [string, number][]) {
   PRIVATE_NETS.addSubnet(net, bits, 'ipv4')
 }
@@ -805,7 +810,11 @@ for (const [net, bits] of [
   ['fc00::', 7],
   ['fe80::', 10],
   ['fec0::', 10],
-  ['64:ff9b::', 96]
+  ['ff00::', 8],
+  ['64:ff9b::', 96],
+  ['64:ff9b:1::', 48],
+  ['::ffff:0:0:0', 96],
+  ['2001:db8::', 32]
 ] as [string, number][]) {
   PRIVATE_NETS.addSubnet(net, bits, 'ipv6')
 }
@@ -827,19 +836,36 @@ function isPrivateAddress(address: string): boolean {
   return PRIVATE_NETS.check(ip, 'ipv6')
 }
 
-/** 退订网址能不能替用户访问：必须是公网上的正常域名，解析出来的地址也不能是内网或本机 */
+/** 退订网址能不能替用户访问：必须是公网上的正常域名，解析出来的地址也不能是内网或本机（解析失败或超时一律拒绝） */
 async function isSafePublicHost(hostname: string): Promise<boolean> {
   const host = hostname.toLowerCase().replace(/\.$/, '')
   const bare = host.replace(/^\[|\]$/g, '')
+  if (!bare) return false
   if (isIP(bare)) return !isPrivateAddress(bare)
-  // 没有点的主机名、本机和内网专用的后缀
-  if (!host.includes('.') || /(^|\.)(localhost|local|internal|lan|home|corp|intranet|home\.arpa)$/.test(host)) return false
+  // 必须是合法公网域名格式（排除无点主机名、纯数字伪 IP 与保留/内网专用后缀）
+  if (
+    host.length > 253 ||
+    !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host) ||
+    /(^|\.)(localhost|local|localdomain|internal|lan|home|corp|intranet|home\.arpa|arpa|invalid|test|example|onion|alt|private)$/.test(host)
+  ) {
+    return false
+  }
+  const tld = host.slice(host.lastIndexOf('.') + 1)
+  if (!/^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/.test(tld)) return false
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const found = await lookup(host, { all: true })
+    const found = await Promise.race([
+      lookup(host, { all: true }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('DNS_TIMEOUT')), 5000)
+      })
+    ])
     return found.length > 0 && found.every((a) => !isPrivateAddress(a.address))
   } catch {
-    // 本机解析不出来（比如只有走代理才能解析）：交给后面的请求去试，域名本身看起来是正常的公网域名
-    return true
+    // 严格失败关闭：解析失败或超时绝不放行，防止借代理侧内网 DNS 触发 SSRF
+    return false
+  } finally {
+    if (timer) clearTimeout(timer)
   }
 }
 
@@ -874,9 +900,50 @@ function forReader(account: Account, detail: MessageDetail): MessageDetail {
 }
 
 function need(accountId: string): Account {
+  if (typeof accountId !== 'string' || !accountId.trim()) throw new Error('账号参数无效')
   const a = getAccount(accountId)
   if (!a) throw new Error('账号不存在')
   return a
+}
+
+function needFolder(folder: unknown): string {
+  if (typeof folder !== 'string' || !folder.trim() || folder.length > 512 || /[\0\r\n]/.test(folder)) {
+    throw new Error('文件夹路径无效')
+  }
+  return folder
+}
+
+function needUid(uid: unknown): number {
+  if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid <= 0) {
+    throw new Error('邮件编号无效')
+  }
+  return uid
+}
+
+function needUids(uids: unknown): number | number[] {
+  if (typeof uids === 'number') return needUid(uids)
+  if (!Array.isArray(uids) || uids.length > 5000) throw new Error('邮件编号列表无效')
+  for (const u of uids) needUid(u)
+  return uids as number[]
+}
+
+function needIndex(index: unknown): number {
+  if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0 || index >= 10000) {
+    throw new Error('附件序号无效')
+  }
+  return index
+}
+
+function raceWithTimeout<T>(promise: Promise<T>, ms: number, makeError: () => Error): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(makeError()), ms)
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
 }
 
 // 双击就能执行代码、含宏、加载脚本或能绕过系统安全提示的文件类型：不直接打开，只允许另存
@@ -1053,9 +1120,15 @@ function registerIpc(): void {
   })
   handle('send:undo', (id: string) => {
     if (sending.has(id)) throw new Error('来不及了，这封邮件已经在发送')
-    if (!getData().scheduled.some((s) => s.id === id)) throw new Error('来不及了，这封邮件已经发出去了')
+    const target = getData().scheduled.find((s) => s.id === id)
+    if (!target) throw new Error('来不及了，这封邮件已经发出去了')
     liveUndo.delete(id)
-    const data = updateData({ scheduled: getData().scheduled.filter((s) => s.id !== id) })
+    const remaining = getData().scheduled.filter((s) => s.id !== id)
+    const data = updateData({ scheduled: remaining })
+    // 撤销发送且该账号没有其他即将发出的邮件时，立即释放预热的 SMTP 连接
+    if (!remaining.some((s) => s.message.accountId === target.message.accountId && s.sendAt - Date.now() < 60000)) {
+      dropWarm(target.message.accountId)
+    }
     // 上一版 state.json 的备份里还留着这封信，删掉它：撤销了的信绝不能因为读了旧备份又被发出去
     dropStateBackup()
     return data
@@ -1074,8 +1147,15 @@ function registerIpc(): void {
     if (failed?.error) throw new Error(failed.error)
     return getData()
   })
-  handle('mail:unseen', (accountId: string, folder: string, skip: number[]) => listUnseen(need(accountId), folder, Array.isArray(skip) ? skip : []))
-  handle('mail:listByUids', (accountId: string, folder: string, uids: number[]) => listByUids(need(accountId), folder, uids))
+  handle('mail:unseen', (accountId: string, folder: string, skip: number[]) => {
+    const cleanSkip = (Array.isArray(skip) ? skip : []).filter((u) => Number.isSafeInteger(u) && u > 0).slice(0, 5000)
+    return listUnseen(need(accountId), needFolder(folder), cleanSkip)
+  })
+  handle('mail:listByUids', (accountId: string, folder: string, uids: number[]) => {
+    if (!Array.isArray(uids) || uids.length > 5000) throw new Error('邮件编号列表无效')
+    for (const u of uids) needUid(u)
+    return listByUids(need(accountId), needFolder(folder), uids)
+  })
 
 
   handle('settings:defaults', () => defaultSettingsCopy())
@@ -1088,6 +1168,7 @@ function registerIpc(): void {
     if (getSettings().compose.syncDrafts !== draftsBefore) scheduleDraftSync(1000)
     // 只有代理变了才需要重新建立连接
     if (JSON.stringify(getSettings().proxy) !== before) {
+      dropAllWarm()
       for (const a of getAccounts()) dropClient(a.id)
       watchAll()
     }
@@ -1174,19 +1255,38 @@ function registerIpc(): void {
 
   handle('accounts:cancelOAuth', () => cancelOAuth())
 
+  // 同一封邮件并发打开时复用同一条在飞拉取（按 accountId|folder|uidValidity|uid 隔离），避免重复下载与 UIDVALIDITY 串信
+  const inflightGet = new Map<string, { promise: Promise<MessageDetail>; markedSeen: boolean }>()
+  const clearInflightGet = (accountId?: string): void => {
+    if (!accountId) {
+      inflightGet.clear()
+      return
+    }
+    const prefix = `${accountId}|`
+    for (const k of [...inflightGet.keys()]) {
+      if (k.startsWith(prefix)) inflightGet.delete(k)
+    }
+  }
+
   handle('accounts:reauth', async (id: string) => {
+    dropWarm(id)
     const account = await reauthAccount(id)
+    dropWarm(id)
     watch(account)
     return account
   })
 
   handle('accounts:update', async (id: string, patch: AccountPatch) => {
+    dropWarm(id)
     const account = await updateAccount(id, patch)
+    dropWarm(id)
     watch(account)
     return account
   })
 
   handle('accounts:remove', (id: string) => {
+    dropWarm(id)
+    clearInflightGet(id)
     stopWatcher(id)
     removeAccount(id)
     forgetAccountData(id)
@@ -1201,10 +1301,13 @@ function registerIpc(): void {
     return folders
   })
   handle('mail:list', async (accountId: string, folder: string, before?: number) => {
+    const account = need(accountId)
+    const f = needFolder(folder)
+    const b = before === undefined || before === null ? undefined : needUid(before)
     // 刷新第一页时把上次存的那一页交给它：只补取变了的，不用整页重取
-    const page = applyPendingSeen(accountId, folder, await listMessages(need(accountId), folder, before, 'main', before ? null : getCachedList(accountId, folder)))
+    const page = applyPendingSeen(account.id, f, await listMessages(account, f, b, 'main', b ? null : getCachedList(account.id, f)))
     // 只缓存最新的一页，下次打开时先显示它
-    if (!before) putCachedList(accountId, folder, page)
+    if (!b) putCachedList(account.id, f, page)
     return page
   })
   // 手动点刷新：把这几个邮箱的连接断开重连，服务器那边改了设置（比如 163 的「收取全部邮件」）才会生效
@@ -1212,16 +1315,18 @@ function registerIpc(): void {
     for (const id of Array.isArray(ids) ? ids : []) dropClient(String(id))
   })
   handle('cache:list', (accountId: string, folder: string) => {
-    const c = getCachedList(accountId, folder)
-    return c ? applyPendingSeen(accountId, folder, c) : null
+    const f = needFolder(folder)
+    const c = getCachedList(accountId, f)
+    return c ? applyPendingSeen(accountId, f, c) : null
   })
   handle('cache:info', () => cacheSize())
   handle('cache:clear', () => {
+    clearInflightGet()
     resetMemoryCaches()
     clearCache()
     return cacheSize()
   })
-  handle('mail:search', (accountId: string, folder: string, q: string) => searchMessages(need(accountId), folder, q))
+  handle('mail:search', (accountId: string, folder: string, q: string) => searchMessages(need(accountId), needFolder(folder), String(q || '')))
   // 本机缓存里先搜一遍（不连服务器，马上有结果）
   handle('cache:search', (accountId: string, folder: string, q: string) => {
     need(accountId)
@@ -1232,59 +1337,102 @@ function registerIpc(): void {
     for (const m of hits) byFolder.set(m.folder, [...(byFolder.get(m.folder) ?? []), m])
     return [...byFolder.entries()].flatMap(([path, messages]) => applyPendingSeen(accountId, path, { messages }).messages)
   })
-  handle('mail:previews', (accountId: string, folder: string, uids: number[]) => getPreviews(need(accountId), folder, uids))
+  handle('mail:previews', (accountId: string, folder: string, uids: number[]) => {
+    const list = (Array.isArray(uids) ? uids : []).filter((u) => Number.isSafeInteger(u) && u > 0).slice(0, 200)
+    return getPreviews(need(accountId), needFolder(folder), list)
+  })
   handle('mail:get', async (accountId: string, folder: string, uid: number, markSeen?: boolean) => {
     const account = need(accountId)
+    const f = needFolder(folder)
+    const u = needUid(uid)
+    const wantSeen = markSeen !== false
     // 读过的邮件正文不会变，直接用缓存；已读标记在后台补上
-    const cached = getCachedDetail(accountId, folder, uid)
+    const cached = getCachedDetail(account.id, f, u)
     // 旧版本存下来的缓存里没有退订信息，遇到就重新取一次
     if (cached && cached.v === DETAIL_VERSION) {
-      if (markSeen !== false) markSeenSoon(account, folder, uid, cached.uidValidity)
+      if (wantSeen) markSeenSoon(account, f, u, cached.uidValidity)
       return forReader(account, cached)
     }
-    let detail: MessageDetail
-    try {
-      // 睡眠唤醒、换网络之后，旧连接常常是「假活着」，请求会一直挂着。15 秒没回来就断开这个邮箱的连接，用新连接再取一次
-      const tryGet = (ms: number): Promise<MessageDetail> =>
-        Promise.race([
-          getMessage(account, folder, uid, markSeen !== false),
-          new Promise<never>((_, reject) => setTimeout(() => reject(Object.assign(new Error('连接服务器超时'), { slow: true })), ms))
-        ])
+
+    const startValidity = getFolderUidValidity(account.id, f) || ''
+    const key = `${account.id}|${f}|${startValidity}|${u}`
+    const existing = inflightGet.get(key)
+    if (existing) {
       try {
-        detail = await tryGet(15000)
+        const detail = await existing.promise
+        if (!getAccount(account.id)) throw new Error('账号不存在')
+        const curValidity = getFolderUidValidity(account.id, f)
+        if (curValidity && detail.uidValidity && curValidity !== detail.uidValidity) {
+          throw new Error('该文件夹的邮件索引已更新，请刷新列表后重新打开')
+        }
+        if (wantSeen && !existing.markedSeen) markSeenSoon(account, f, u, detail.uidValidity)
+        return forReader(account, detail)
+      } catch (err) {
+        if (cached) return forReader(account, cached)
+        throw err
+      }
+    }
+
+    const fetchWithRecovery = async (): Promise<MessageDetail> => {
+      const slowError = (): Error => Object.assign(new Error('连接服务器超时'), { slow: true })
+      const firstPromise = getMessage(account, f, u, wantSeen)
+      // 防止超时分支抛弃 firstPromise 时触发未处理拒绝
+      void firstPromise.catch(() => undefined)
+      try {
+        return await raceWithTimeout(firstPromise, 15000, slowError)
       } catch (first) {
         if (!(first as { slow?: boolean }).slow) throw first
-        if (isConnecting(account.id)) {
-          // 还在排队连接（刚唤醒、很多邮箱同时在连）：连接是慢，不是断了，推倒重来只会重新排队，接着等
-          console.warn(`[打开邮件] ${account.email} 15 秒还在等连接，继续等`)
-          detail = await tryGet(60000)
-        } else {
-          console.warn(`[打开邮件] ${account.email} 15 秒没有回应，断开重连后再试一次`)
-          dropClient(account.id, undefined, true)
-          detail = await tryGet(40000)
+        if (isConnecting(account.id, 'main')) {
+          // 前台 main 连接还在排队或握手：复用同一条正在进行的请求继续等待，绝不发起重复拉取
+          console.warn(`[打开邮件] ${account.email} 15 秒还在等连接，继续等待当前请求`)
+          return await raceWithTimeout(firstPromise, 60000, slowError)
         }
+        console.warn(`[打开邮件] ${account.email} 15 秒没有回应，断开重连后再试一次`)
+        dropClient(account.id, undefined, true)
+        const retryPromise = getMessage(account, f, u, wantSeen)
+        void retryPromise.catch(() => undefined)
+        return await raceWithTimeout(retryPromise, 40000, slowError)
       }
+    }
+
+    const run = fetchWithRecovery()
+      .then((detail) => {
+        if (!getAccount(account.id)) throw new Error('账号不存在')
+        const curValidity = getFolderUidValidity(account.id, f)
+        if (curValidity && detail.uidValidity && curValidity !== detail.uidValidity) {
+          throw new Error('该文件夹的邮件索引已更新，请刷新列表后重新打开')
+        }
+        putCachedDetail(detail)
+        return detail
+      })
+      .finally(() => {
+        if (inflightGet.get(key)?.promise === run) inflightGet.delete(key)
+      })
+    inflightGet.set(key, { promise: run, markedSeen: wantSeen })
+
+    try {
+      return forReader(account, await run)
     } catch (err) {
       // 没连上服务器：旧缓存虽然没有退订信息，正文还是能看的
-      if (cached) return forReader(account, cached)
+      if (cached && getAccount(account.id)) return forReader(account, cached)
       throw err
     }
-    putCachedDetail(detail)
-    return forReader(account, detail)
   })
   // 提前把马上可能要看的邮件取回来存好（鼠标停在上面、J/K 翻信时的前后几封）。不改已读状态，走后台连接，出错不吭声
   const prefetching = new Set<string>()
   handle('mail:prefetch', async (accountId: string, folder: string, uids: number[]) => {
     const account = need(accountId)
-    const list = (Array.isArray(uids) ? uids : []).filter((u) => Number.isInteger(u) && u > 0).slice(0, 6)
+    const f = needFolder(folder)
+    const list = (Array.isArray(uids) ? uids : []).filter((u) => Number.isSafeInteger(u) && u > 0).slice(0, 6)
     for (const uid of list) {
-      const key = `${accountId}|${folder}|${uid}`
-      if (prefetching.has(key)) continue
-      const cached = getCachedDetail(accountId, folder, uid)
+      const key = `${account.id}|${f}|${uid}`
+      const inflightKey = `${account.id}|${f}|${getFolderUidValidity(account.id, f) || ''}|${uid}`
+      if (prefetching.has(key) || inflightGet.has(inflightKey)) continue
+      const cached = getCachedDetail(account.id, f, uid)
       if (cached && cached.v === DETAIL_VERSION) continue
       prefetching.add(key)
       try {
-        const detail = await getMessage(account, folder, uid, false, { lane: 'bg', maxSize: PREFETCH_MAX_BYTES })
+        const detail = await getMessage(account, f, uid, false, { lane: 'bg', maxSize: PREFETCH_MAX_BYTES })
         putCachedDetail(detail)
       } catch {
         // 取不到就算了，真点开的时候会再取一次并报告错误
@@ -1307,13 +1455,21 @@ function registerIpc(): void {
   // 退订：地址以邮件头里写的为准（重新从邮件里读，不用界面传来的），按能做到的最省事的方式来
   handle('mail:unsubscribe', async (accountId: string, folder: string, uid: number) => {
     const account = need(accountId)
-    const cached = getCachedDetail(accountId, folder, uid)
-    const detail = cached && cached.v === DETAIL_VERSION ? cached : await getMessage(account, folder, uid, false)
+    const f = needFolder(folder)
+    const uId = needUid(uid)
+    const cached = getCachedDetail(account.id, f, uId)
+    const detail = cached && cached.v === DETAIL_VERSION ? cached : await getMessage(account, f, uId, false)
     const info = detail.unsubscribeInfo
     if (!info) throw new Error('这封邮件没有提供退订方式')
     if (info.oneClick && info.url) {
       const u = new URL(info.url)
-      if (u.protocol !== 'https:' || u.username || u.password || !(await isSafePublicHost(u.hostname))) {
+      if (
+        u.protocol !== 'https:' ||
+        (u.port !== '' && u.port !== '443') ||
+        u.username ||
+        u.password ||
+        !(await isSafePublicHost(u.hostname))
+      ) {
         throw new Error('这封邮件给的退订地址不正常，没有替你访问')
       }
       let res: Response
@@ -1360,8 +1516,10 @@ function registerIpc(): void {
   // 日历邀请：回复「接受 / 待定 / 拒绝」。邀请内容以邮件原文为准（重新读，不用界面传来的），回复只发给邀请里写的组织者
   const inviteDetail = async (accountId: string, folder: string, uid: number): Promise<{ account: Account; detail: MessageDetail }> => {
     const account = need(accountId)
-    const cached = getCachedDetail(accountId, folder, uid)
-    const detail = cached && cached.v === DETAIL_VERSION ? cached : await getMessage(account, folder, uid, false)
+    const f = needFolder(folder)
+    const u = needUid(uid)
+    const cached = getCachedDetail(account.id, f, u)
+    const detail = cached && cached.v === DETAIL_VERSION ? cached : await getMessage(account, f, u, false)
     return { account, detail }
   }
   handle('invite:respond', async (accountId: string, folder: string, uid: number, answer: string) => {
@@ -1401,11 +1559,12 @@ function registerIpc(): void {
     return true
   })
 
-  handle('mail:flag', (accountId: string, folder: string, uids: number | number[], flag: 'seen' | 'flagged', value: boolean) =>
-    setFlag(need(accountId), folder, uids, flag, value)
-  )
-  handle('mail:markAll', (accountId: string, folder: string, seen: boolean) => markAll(need(accountId), folder, seen))
-  handle('mail:empty', (accountId: string, folder: string) => emptyFolder(need(accountId), folder))
+  handle('mail:flag', (accountId: string, folder: string, uids: number | number[], flag: 'seen' | 'flagged', value: boolean) => {
+    if (flag !== 'seen' && flag !== 'flagged') throw new Error('不支持的标记类型')
+    return setFlag(need(accountId), needFolder(folder), needUids(uids), flag, !!value)
+  })
+  handle('mail:markAll', (accountId: string, folder: string, seen: boolean) => markAll(need(accountId), needFolder(folder), !!seen))
+  handle('mail:empty', (accountId: string, folder: string) => emptyFolder(need(accountId), needFolder(folder)))
   // 会话里你自己发出去的回复（在「已发送」里）。有的邮箱不支持这样查，没查成就返回空值（界面保持原样）
   handle('mail:threadSent', (accountId: string, ids: string[]) =>
     findSentReplies(need(accountId), Array.isArray(ids) ? ids.slice(0, 200) : []).catch(() => null)
@@ -1436,35 +1595,42 @@ function registerIpc(): void {
     nativeTheme.themeSource = theme === 'light' || theme === 'dark' || theme === 'system' ? theme : getSettings().general.theme
     return true
   })
-  handle('mail:delete', (accountId: string, folder: string, uids: number | number[]) => deleteMessage(need(accountId), folder, uids))
-  handle('mail:archive', (accountId: string, folder: string, uids: number | number[]) => archiveMessage(need(accountId), folder, uids))
+  handle('mail:delete', (accountId: string, folder: string, uids: number | number[]) => deleteMessage(need(accountId), needFolder(folder), needUids(uids)))
+  handle('mail:archive', (accountId: string, folder: string, uids: number | number[]) => archiveMessage(need(accountId), needFolder(folder), needUids(uids)))
   handle('mail:move', (accountId: string, folder: string, uids: number | number[], target: string) =>
-    moveMessage(need(accountId), folder, uids, target)
+    moveMessage(need(accountId), needFolder(folder), needUids(uids), needFolder(target))
   )
   handle('mail:send', (msg: OutgoingMessage) => {
     assertAttachmentsAuthorized(msg.attachments)
     return sendMessage(need(msg.accountId), msg)
   })
 
-  handle('attachment:save', async (accountId: string, folder: string, uid: number, index: number) => {
-    const att = await getAttachment(need(accountId), folder, uid, index)
+  handle('attachment:save', async (accountId: string, folder: string, uid: number, index: number, part?: string, filename?: string) => {
+    const account = need(accountId)
+    const f = needFolder(folder)
+    const u = needUid(uid)
+    const idx = needIndex(index)
+    const meta = await getAttachmentMeta(account, f, u, idx, part, filename)
     const res = await dialog.showSaveDialog(win!, {
-      defaultPath: join(app.getPath('downloads'), safeFilename(att.filename || '附件'))
+      defaultPath: join(app.getPath('downloads'), safeFilename(meta.filename || '附件'))
     })
     if (res.canceled || !res.filePath) return false
-    await writeFile(res.filePath, att.content)
+    await saveAttachmentToFile(account, f, u, idx, res.filePath, meta.part, filename || meta.filename)
     await markFromInternet(res.filePath)
     return true
   })
 
-  // 把邮件导出成 .eml 原文件，Outlook、Foxmail 等都能打开
+  // 把邮件导出成 .eml 原文件，Outlook、Foxmail 等都能打开（流式落盘，避免超大邮件占满内存）
   handle('mail:export', async (accountId: string, folder: string, uid: number, name: string) => {
+    const account = need(accountId)
+    const f = needFolder(folder)
+    const u = needUid(uid)
     const res = await dialog.showSaveDialog(win!, {
       defaultPath: join(app.getPath('downloads'), safeFilename(name || '邮件') + '.eml'),
       filters: [{ name: '邮件文件', extensions: ['eml'] }]
     })
     if (res.canceled || !res.filePath) return false
-    await writeFile(res.filePath, await getRawMessage(need(accountId), folder, uid))
+    await saveRawMessageToFile(account, f, u, res.filePath)
     return true
   })
 
@@ -1564,6 +1730,8 @@ function registerIpc(): void {
     const before = getAccounts().map((a) => a.id)
     // 账号换了一批之后：连接、缓存和界面都按现在磁盘上的账号重新来一遍
     const resync = (): void => {
+      clearInflightGet()
+      dropAllWarm()
       stopAll()
       for (const id of before) {
         forgetWatcherState(id)
@@ -1654,36 +1822,53 @@ function registerIpc(): void {
     return true
   })
 
-  // 预览附件：图片和文字交给界面直接显示；PDF 另开一个只读的小窗口。都只是看，不会运行任何东西
-  handle('attachment:preview', async (accountId: string, folder: string, uid: number, index: number): Promise<AttachmentPreview> => {
-    const att = await getAttachment(need(accountId), folder, uid, index)
-    const name = safeFilename(att.filename || '附件').replace(/[. ]+$/, '') || '附件'
+  // 预览附件：先取元数据按扩展名分流，图片/文本受字节上限流式读取，PDF 流式落盘后在只读小窗口查看，不支持的格式零下载直接拒绝
+  handle('attachment:preview', async (accountId: string, folder: string, uid: number, index: number, part?: string, filename?: string): Promise<AttachmentPreview> => {
+    const account = need(accountId)
+    const f = needFolder(folder)
+    const u = needUid(uid)
+    const idx = needIndex(index)
+    const meta = await getAttachmentMeta(account, f, u, idx, part, filename)
+    const expected = filename || meta.filename
+    const name = safeFilename(meta.filename || '附件').replace(/[. ]+$/, '') || '附件'
     const ext = extname(name).toLowerCase()
     const image = IMAGE_TYPES[ext]
     if (image) {
-      if (att.content.length > 15 * 1024 * 1024) throw new Error('这张图片太大了，请用「保存」或「用其他程序打开」来看')
+      const imageLimit = 15 * 1024 * 1024
+      if (meta.size > imageLimit * 1.15) throw new Error('这张图片太大了，请用「保存」或「用其他程序打开」来看')
+      let att: Awaited<ReturnType<typeof getAttachmentBuffer>>
+      try {
+        att = await getAttachmentBuffer(account, f, u, idx, { maxBytes: imageLimit, part: meta.part, expectedFilename: expected })
+      } catch (err) {
+        if (/超过限制/.test((err as Error).message)) {
+          throw new Error('这张图片太大了，请用「保存」或「用其他程序打开」来看')
+        }
+        throw err
+      }
       return { kind: 'image', name, url: `data:${image};base64,${att.content.toString('base64')}` }
     }
     if (TEXT_EXT.has(ext)) {
       const limit = 400 * 1024
-      const part = att.content.subarray(0, limit)
-      let text = part.toString('utf8')
-      // 很多国内软件导出的文本、表格是 GBK 编码，按 UTF-8 读出来全是乱码时换 GBK 再读
-      if ((text.match(/\ufffd/g) || []).length > 3) {
-        try {
-          text = new TextDecoder('gbk').decode(part)
-        } catch {
-          // 这个环境不支持 GBK 就还用原来的
-        }
-      }
-      return { kind: 'text', name, text, truncated: att.content.length > limit }
+      const att = await getAttachmentBuffer(account, f, u, idx, {
+        maxBytes: limit,
+        allowTruncate: true,
+        part: meta.part,
+        expectedFilename: expected
+      })
+      const text = decodeTextBuffer(att.content, att.charset, att.truncated)
+      return { kind: 'text', name, text, truncated: att.truncated }
     }
     if (ext === '.pdf') {
       const dir = join(app.getPath('temp'), 'bluebird', 'pdf-' + randomUUID())
       await mkdir(dir, { recursive: true })
       const file = join(dir, name)
-      await writeFile(file, att.content)
-      await markFromInternet(file)
+      try {
+        await saveAttachmentToFile(account, f, u, idx, file, meta.part, expected)
+        await markFromInternet(file)
+      } catch (err) {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+        throw err
+      }
       const v = new BrowserWindow({
         width: 1000,
         height: 820,
@@ -1719,18 +1904,27 @@ function registerIpc(): void {
     throw new Error('这种文件不能直接预览，请用「打开」')
   })
 
-  handle('attachment:open', async (accountId: string, folder: string, uid: number, index: number) => {
-    const att = await getAttachment(need(accountId), folder, uid, index)
-    // Windows 会忽略文件名结尾的点和空格，先去掉再判断类型，防止「xxx.exe.」这种写法蒙混过关
-    const name = safeFilename(att.filename || '附件').replace(/[. ]+$/, '') || '附件'
+  handle('attachment:open', async (accountId: string, folder: string, uid: number, index: number, part?: string, filename?: string) => {
+    const account = need(accountId)
+    const f = needFolder(folder)
+    const u = needUid(uid)
+    const idx = needIndex(index)
+    const meta = await getAttachmentMeta(account, f, u, idx, part, filename)
+    // Windows 会忽略文件名结尾的点和空格，先去掉再判断类型，防止「xxx.exe.」这种写法蒙混过关（高危文件零字节下载拦截）
+    const name = safeFilename(meta.filename || '附件').replace(/[. ]+$/, '') || '附件'
     if (DANGEROUS_EXT.has(extname(name).toLowerCase())) {
       throw new Error('这是可执行文件，为了安全不直接打开。如果确认来源可靠，请先「保存」再自行处理。')
     }
     const dir = join(app.getPath('temp'), 'bluebird', 'open-' + randomUUID())
     await mkdir(dir, { recursive: true })
     const file = join(dir, name)
-    await writeFile(file, att.content)
-    await markFromInternet(file)
+    try {
+      await saveAttachmentToFile(account, f, u, idx, file, meta.part, filename || meta.filename)
+      await markFromInternet(file)
+    } catch (err) {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      throw err
+    }
     openedTempDirs.add(dir)
     // 敏感附件不长期驻留磁盘：30 分钟后尝试清理（若仍被外部程序占用则在退出时兜底清理）
     setTimeout(() => {
@@ -1866,6 +2060,7 @@ app.whenReady().then(() => {
       }
       if (run !== resumeRun) return
       console.warn(`[电源] 唤醒 ${((Date.now() - woke) / 1000).toFixed(1)} 秒后网络就绪，开始重连`)
+      dropAllWarm()
       for (const a of getAccounts()) dropClient(a.id)
       watchAll()
       // OAuth 令牌睡一晚早过期了：趁连接排队的时候先把令牌刷新好，不用等轮到连接时再去换
@@ -1927,5 +2122,6 @@ app.on('before-quit', (e) => {
   // 还没来得及写盘的待标已读队列与自动备份，退出前补上
   flushPendingSeen()
   flushBackup()
+  dropAllWarm()
   stopAll()
 })

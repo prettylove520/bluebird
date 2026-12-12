@@ -14,7 +14,7 @@ import {
   upsertAccount
 } from './store'
 import { dropClient, forgetWatcherState, stopWatcher, testImap } from './mail/imap'
-import { testSmtp } from './mail/smtp'
+import { dropWarm, testSmtp } from './mail/smtp'
 import { forgetAccount } from './mail/service'
 
 const COLORS = ['#3b82f6', '#ef4444', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#14b8a6', '#f97316']
@@ -67,6 +67,7 @@ export async function addOAuthAccount(provider: OAuthProvider, name?: string): P
   if (existing) {
     setSecret(existing.id, secret)
     dropClient(existing.id)
+    dropWarm(existing.id)
     return existing
   }
 

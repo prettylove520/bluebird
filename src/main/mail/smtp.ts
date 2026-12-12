@@ -15,7 +15,7 @@ import { proxyRouteOrDirect } from '../net'
 import { noteContacts } from '../contacts'
 import { isAuthorizedAttachment } from './attachment-guard'
 import { friendlyError, isAuthError, isConnectionError } from './errors'
-import { appendMessage, findSpecialPath, getAttachment, setFlag } from './service'
+import { appendMessage, findSpecialPath, getAttachmentBuffer, setFlag } from './service'
 
 /** EHLO 里的主机名必须是 ASCII；中文电脑名会被部分服务器拒绝 */
 function ehloName(): string {
@@ -82,19 +82,69 @@ interface Warm {
   /** 连好并登录成功是 true */
   ready: Promise<boolean>
   dead: boolean
+  timer?: ReturnType<typeof setTimeout>
 }
 const warm = new Map<string, Warm>()
 
-function dropWarm(accountId: string, w?: Warm): void {
-  const cur = warm.get(accountId)
-  if (!cur || (w && cur !== w)) return
-  warm.delete(accountId)
-  cur.dead = true
+function closeConn(conn?: SMTPConnection): void {
+  if (!conn) return
   try {
-    cur.conn?.close()
+    conn.close()
   } catch {
     // 已经断了
   }
+}
+
+export function dropWarm(accountId: string, w?: Warm): void {
+  const cur = warm.get(accountId)
+  if (!cur || (w && cur !== w)) return
+  warm.delete(accountId)
+  if (cur.timer) {
+    clearTimeout(cur.timer)
+    cur.timer = undefined
+  }
+  cur.dead = true
+  closeConn(cur.conn)
+}
+
+export function dropAllWarm(): void {
+  for (const id of [...warm.keys()]) dropWarm(id)
+}
+
+/** 在 SMTPConnection 上执行单步异步调用：同时监听 error/end 防服务器静默断连永不 settle，完成后清理监听 */
+function runSmtpStep(conn: SMTPConnection, invoke: (cb: (err?: Error | null) => void) => void): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false
+    const cleanup = (): void => {
+      conn.removeListener('error', onErr)
+      conn.removeListener('end', onEnd)
+    }
+    const onErr = (err: Error): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+    const onEnd = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error('发信服务器连接已断开'))
+    }
+    conn.once('error', onErr)
+    conn.once('end', onEnd)
+    try {
+      invoke((err) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (err) reject(err)
+        else resolve()
+      })
+    } catch (err) {
+      onErr(err instanceof Error ? err : new Error(String(err)))
+    }
+  })
 }
 
 /** 点了「发送」、还在撤销倒计时里的时候调用 */
@@ -103,20 +153,36 @@ export function warmSmtp(account: Account): void {
   const w: Warm = { dead: false, ready: Promise.resolve(false) }
   w.ready = (async (): Promise<boolean> => {
     const { transporter: t, accessToken } = await createTransport(account)
+    if (w.dead) {
+      t.close()
+      return false
+    }
     w.accessToken = accessToken
-    // 代理的接法在 nodemailer 内部：发信前它把「怎么取到一条通到服务器的线路」放在这两个位置之一
-    const inner = (t as unknown as { transporter: { options: SMTPConnection.Options; getSocket: SocketGetter; getAuth(a: object): unknown } }).transporter
+    // 防御性探测 nodemailer 内部结构：若将来升级 nodemailer 内部字段变更，优雅回退常规发信而非报错
+    const inner = (t as unknown as {
+      transporter?: { options?: SMTPConnection.Options; getSocket?: SocketGetter; getAuth?: (a: object) => unknown }
+    }).transporter
     const own = (t as unknown as { getSocket?: SocketGetter | false }).getSocket
-    const getSocket: SocketGetter = typeof own === 'function' ? own : inner.getSocket.bind(inner)
+    const getSocket: SocketGetter | undefined =
+      typeof own === 'function' ? own : typeof inner?.getSocket === 'function' ? inner.getSocket.bind(inner) : undefined
+    if (!inner?.options || !getSocket || typeof inner.getAuth !== 'function') {
+      t.close()
+      dropWarm(account.id, w)
+      return false
+    }
     const extra = await new Promise<Record<string, unknown> | false | undefined>((resolve, reject) =>
       getSocket(inner.options, (err, so) => (err ? reject(err) : resolve(so)))
     )
     if (w.dead) {
       const sock = extra ? (extra.connection as { destroy?(): void } | undefined) : undefined
       sock?.destroy?.()
+      t.close()
       return false
     }
     const options = extra && extra.connection ? { ...inner.options, ...extra } : inner.options
+    const auth = inner.getAuth({})
+    // 所需选项与鉴权信息均已提取完毕，关闭临时 transporter 释放内部事件监听
+    t.close()
     const conn = new SMTPConnection(options)
     w.conn = conn
     conn.on('error', () => {
@@ -125,25 +191,28 @@ export function warmSmtp(account: Account): void {
     conn.once('end', () => {
       w.dead = true
     })
-    await new Promise<void>((resolve, reject) => {
-      conn.once('error', reject)
-      conn.connect(() => resolve())
-    })
-    const auth = inner.getAuth({})
+    await runSmtpStep(conn, (cb) => conn.connect(((err?: Error) => cb(err)) as () => void))
+    if (w.dead) {
+      closeConn(conn)
+      return false
+    }
     // allowsAuth：服务器在握手时说了支持登录（类型说明里没有这个字段）
     if (auth && ((conn as unknown as { allowsAuth?: boolean }).allowsAuth || (options as { forceAuth?: boolean }).forceAuth)) {
-      await new Promise<void>((resolve, reject) =>
-        conn.login(auth as Parameters<SMTPConnection['login']>[0], (err) => (err ? reject(err) : resolve()))
-      )
+      await runSmtpStep(conn, (cb) => conn.login(auth as Parameters<SMTPConnection['login']>[0], cb))
     }
-    return !w.dead
+    if (w.dead) {
+      closeConn(conn)
+      return false
+    }
+    return true
   })().catch(() => {
     dropWarm(account.id, w)
     return false
   })
   warm.set(account.id, w)
   // 一直没用上（撤销了、或者排到别的时间发）：一分钟后关掉，不占着服务器的连接
-  setTimeout(() => dropWarm(account.id, w), 60000).unref?.()
+  w.timer = setTimeout(() => dropWarm(account.id, w), 60000)
+  w.timer.unref?.()
 }
 type SocketGetter = (options: unknown, cb: (err: Error | null, socketOptions?: Record<string, unknown> | false) => void) => void
 
@@ -157,29 +226,22 @@ async function sendWarm(
   const w = warm.get(account.id)
   if (!w) return false
   warm.delete(account.id)
+  if (w.timer) {
+    clearTimeout(w.timer)
+    w.timer = undefined
+  }
   const ok = await w.ready
   const conn = w.conn
   if (!ok || w.dead || !conn) {
-    try {
-      conn?.close()
-    } catch {
-      // 已经断了
-    }
+    closeConn(conn)
     return false
   }
   onToken?.(w.accessToken)
   try {
-    await new Promise<void>((resolve, reject) => {
-      conn.once('error', reject)
-      conn.send(envelope as SMTPConnection.Envelope, raw, (err) => (err ? reject(err) : resolve()))
-    })
+    await runSmtpStep(conn, (cb) => conn.send(envelope as SMTPConnection.Envelope, raw, cb))
     return true
   } finally {
-    try {
-      conn.close()
-    } catch {
-      // 已经断了
-    }
+    closeConn(conn)
   }
 }
 
@@ -222,6 +284,10 @@ export async function buildRaw(
   const bcc = normalizeRecipients(msg.bcc)
 
   const attachments: Mail.Attachment[] = []
+  const MAX_FORWARD_SINGLE = 35 * 1024 * 1024
+  const MAX_FORWARD_TOTAL = 50 * 1024 * 1024
+  let forwardedBytes = 0
+
   for (const a of msg.attachments) {
     if (a.path) {
       // 草稿或定时邮件是从别的电脑的备份里恢复来的话，附件原来的位置在这台电脑上不存在
@@ -241,15 +307,25 @@ export async function buildRaw(
         if (draft) continue
         throw new Error('原邮件所在的账号已被删除，无法转发附件')
       }
-      let att: Awaited<ReturnType<typeof getAttachment>>
+      const budget = Math.min(MAX_FORWARD_SINGLE, MAX_FORWARD_TOTAL - forwardedBytes)
+      if (budget <= 0) {
+        if (draft) continue
+        throw new Error('转发的附件总大小超过 50 MB 上限，请先保存到本地再分批发送')
+      }
+      let att: Awaited<ReturnType<typeof getAttachmentBuffer>>
       try {
-        att = await getAttachment(source, a.fromMessage.folder, a.fromMessage.uid, a.fromMessage.index)
+        att = await getAttachmentBuffer(source, a.fromMessage.folder, a.fromMessage.uid, a.fromMessage.index, {
+          maxBytes: budget,
+          part: a.fromMessage.part,
+          expectedFilename: a.filename
+        })
       } catch (err) {
         if (draft) continue
         // 取原邮件附件时连不上服务器，也算「过一会儿再试可能就好」
         const text = (err as Error).message
         throw Object.assign(new Error(`没能取到要转发的附件：${text}`), { retryable: /连接服务器失败|找不到服务器/.test(text) })
       }
+      forwardedBytes += att.content.length
       attachments.push({ filename: att.filename || a.filename, content: att.content, contentType: att.contentType })
     }
   }

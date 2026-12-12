@@ -29,6 +29,30 @@ declare module 'imapflow' {
     status?: { messages?: number; unseen?: number }
   }
 
+  export interface MessageStructureObject {
+    part?: string
+    type?: string
+    parameters?: Record<string, string>
+    id?: string
+    encoding?: string
+    size?: number
+    disposition?: string
+    dispositionParameters?: Record<string, string>
+    childNodes?: MessageStructureObject[]
+  }
+
+  export interface DownloadObject {
+    meta?: {
+      expectedSize?: number
+      contentType?: string
+      charset?: string
+      encoding?: string
+      disposition?: string | false
+      filename?: string
+    }
+    content?: import('stream').Readable
+  }
+
   export interface FetchMessageObject {
     seq: number
     uid: number
@@ -37,14 +61,16 @@ declare module 'imapflow' {
     internalDate?: Date | string
     source?: Buffer
     headers?: Buffer
-    bodyStructure?: unknown
+    bodyStructure?: MessageStructureObject
     envelope?: {
       date?: Date | string
       subject?: string
       messageId?: string
+      inReplyTo?: string
       from?: { name?: string; address?: string }[]
       to?: { name?: string; address?: string }[]
       cc?: { name?: string; address?: string }[]
+      replyTo?: { name?: string; address?: string }[]
     }
   }
 
@@ -64,6 +90,11 @@ declare module 'imapflow' {
     mailboxClose(): Promise<unknown>
     fetch(range: string | number[], query: object, options?: { uid?: boolean }): AsyncIterableIterator<FetchMessageObject>
     fetchOne(range: string, query: object, options?: { uid?: boolean }): Promise<FetchMessageObject | false>
+    download(
+      range: string,
+      part?: string,
+      options?: { uid?: boolean; chunkSize?: number; maxBytes?: number }
+    ): Promise<DownloadObject>
     search(query: object, options?: { uid?: boolean }): Promise<number[] | false>
     messageFlagsAdd(range: string, flags: string[], options?: { uid?: boolean }): Promise<boolean>
     messageFlagsRemove(range: string, flags: string[], options?: { uid?: boolean }): Promise<boolean>

@@ -114,12 +114,12 @@ export const api = {
   move: (accountId: string, folder: string, uids: number | number[], target: string) =>
     call<void>('move', accountId, folder, uids, target),
   send: (msg: OutgoingMessage) => call<{ savedToSent: boolean }>('send', msg),
-  saveAttachment: (accountId: string, folder: string, uid: number, index: number) =>
-    call<boolean>('saveAttachment', accountId, folder, uid, index),
-  openAttachment: (accountId: string, folder: string, uid: number, index: number) =>
-    call<boolean>('openAttachment', accountId, folder, uid, index),
-  previewAttachment: (accountId: string, folder: string, uid: number, index: number) =>
-    call<AttachmentPreview>('previewAttachment', accountId, folder, uid, index),
+  saveAttachment: (accountId: string, folder: string, uid: number, index: number, part?: string, filename?: string) =>
+    call<boolean>('saveAttachment', accountId, folder, uid, index, part, filename),
+  openAttachment: (accountId: string, folder: string, uid: number, index: number, part?: string, filename?: string) =>
+    call<boolean>('openAttachment', accountId, folder, uid, index, part, filename),
+  previewAttachment: (accountId: string, folder: string, uid: number, index: number, part?: string, filename?: string) =>
+    call<AttachmentPreview>('previewAttachment', accountId, folder, uid, index, part, filename),
   threadSent: (accountId: string, ids: string[]) => call<MessageSummary[] | null>('threadSent', accountId, ids),
   createFolder: (accountId: string, name: string, parent?: string) => call<Folder[]>('createFolder', accountId, name, parent),
   renameFolder: (accountId: string, path: string, name: string) => call<Folder[]>('renameFolder', accountId, path, name),

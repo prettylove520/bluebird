@@ -183,33 +183,106 @@ const connKey = (accountId: string, lane: Lane): string => (lane === 'bg' ? `${a
 // 记录单次 connect 失败对应的 OAuth accessToken：hedge 并发竞速时每条尝试独立绑定，避免后启动尝试覆盖先失败尝试的令牌
 const errorTokens = new WeakMap<object, string>()
 
+function isAbortError(err: unknown): boolean {
+  const e = err as { name?: string; code?: string } | undefined
+  return e?.name === 'AbortError' || e?.code === 'ABORT_ERR'
+}
+
+function makeAbortError(): Error {
+  return Object.assign(new Error('连接已取消'), { name: 'AbortError', code: 'ABORT_ERR' })
+}
+
+/**
+ * 可中断的 IMAP 连接：imapflow 在 TCP/TLS 握手阶段调用 close() 会清除 connectTimeout 但不会 reject connect()，
+ * 因此必须与 signal 的 abort 事件竞速，确保 hedge 取消时立即 reject 归还 withProxySlot 代理槽位，
+ * 并给迟到完成的 connect() 挂尾钩关闭多余 socket。
+ */
+function connectAbortable(client: ImapFlow, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    closeQuietly(client)
+    return Promise.reject(makeAbortError())
+  }
+  const p = client.connect()
+  if (!signal) return p
+  return new Promise<void>((resolve, reject) => {
+    let settled = false
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      closeQuietly(client)
+      void p.then(
+        () => closeQuietly(client),
+        () => undefined
+      )
+      reject(makeAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    p.then(
+      () => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        if (signal.aborted) {
+          closeQuietly(client)
+          reject(makeAbortError())
+        } else {
+          resolve()
+        }
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
+}
+
 async function openClient(account: Account, lane: Lane | 'watch' = 'main'): Promise<ImapFlow> {
-  const make = async (onStart?: () => void): Promise<ImapFlow> => {
+  const make = async (onStart?: () => void, signal?: AbortSignal): Promise<ImapFlow> => {
+    if (signal?.aborted) throw makeAbortError()
     // 从取登录令牌开始算：令牌过期要先去 Google 换新的，这段时间也算在「连上用了多久」里
     const started = Date.now()
     const opts = await buildImapOptions(account)
+    if (signal?.aborted) throw makeAbortError()
     const usedToken = opts.auth.accessToken
     const client = new ImapFlow(opts)
-    // 一定要监听 error，否则断线时会让整个主进程崩溃
-    client.on('error', (err: Error) => console.warn(`[imap ${account.email}]`, err.message))
+    // 一定要监听 error，否则断线时会让整个主进程崩溃；被 hedge 主动取消的连接不刷警告日志
+    client.on('error', (err: Error) => {
+      if (!signal?.aborted) console.warn(`[imap ${account.email}]`, err.message)
+    })
     // 通过代理连的话排队连：一下子冒出十几条连接，有的代理软件会直接掐断。用户正等着的排在前面
     try {
       await (account.useProxy
-        ? withProxySlot(() => {
-            onStart?.()
-            return client.connect()
-          }, lane === 'main' ? 0 : lane === 'bg' ? 1 : 2)
-        : (onStart?.(), client.connect()))
+        ? withProxySlot(
+            () => {
+              if (signal?.aborted) throw makeAbortError()
+              onStart?.()
+              return connectAbortable(client, signal)
+            },
+            lane === 'main' ? 0 : lane === 'bg' ? 1 : 2,
+            signal
+          )
+        : (onStart?.(), connectAbortable(client, signal)))
     } catch (err) {
+      if (signal?.aborted) {
+        closeQuietly(client)
+        throw makeAbortError()
+      }
       if (usedToken && err && typeof err === 'object') errorTokens.set(err, usedToken)
       throw err
+    }
+    if (signal?.aborted) {
+      closeQuietly(client)
+      throw makeAbortError()
     }
     const took = Date.now() - started
     if (took > 2000) console.warn(`[慢] 连上 ${account.email}（${lane}）用了 ${(took / 1000).toFixed(1)} 秒${opts.proxy ? '，走代理' : account.useProxy ? '，代理端口没开、改直连' : ''}`)
     return client
   }
   // 睡眠唤醒、换网络之后，偶尔有一条连接会卡在握手上半分钟以上（日志里见过 37 秒），而同一时刻新开一条两三秒就通。
-  // 所以等一小会儿还没连上，就同时再开一条，谁先通用谁，另一条关掉
+  // 所以等一小会儿还没连上，就同时再开一条，谁先通用谁，另一条立刻取消并释放代理槽位
   // 只给用户正等着的 main 连接做，而且从「真正开始连」起算——排队等位置的时间不算，否则一排队就多开一条，反而把代理压得更慢
   const connectOnce = (): Promise<ImapFlow> =>
     lane === 'main'
@@ -228,40 +301,62 @@ async function openClient(account: Account, lane: Lane | 'watch' = 'main'): Prom
   }
 }
 
-/** 先跑一次；after 毫秒后还没结果就再并行跑一次，先成功的算数，晚到的连接关掉。都失败才报第一个错 */
-function hedge(make: (onStart?: () => void) => Promise<ImapFlow>, after: number, onHedge: () => void): Promise<ImapFlow> {
+/** 先跑一次；after 毫秒后还没结果就再并行跑一次，先成功的算数并立刻中止另一条连接释放槽位。都失败才报第一个错 */
+function hedge(
+  make: (onStart?: () => void, signal?: AbortSignal) => Promise<ImapFlow>,
+  after: number,
+  onHedge: () => void
+): Promise<ImapFlow> {
   return new Promise((resolve, reject) => {
     let done = false
     let running = 0
     let firstErr: unknown
     let timer: ReturnType<typeof setTimeout> | undefined
     let hedged = false
+    const controllers = new Set<AbortController>()
+    const abortOthers = (winner?: AbortController): void => {
+      for (const c of controllers) {
+        if (c !== winner && !c.signal.aborted) c.abort()
+      }
+      controllers.clear()
+    }
     const run = (first: boolean): void => {
       running++
-      make(first ? () => {
-        timer = setTimeout(() => {
-          if (done || hedged) return
-          hedged = true
-          onHedge()
-          run(false)
-        }, after)
-      } : undefined).then(
+      const ctrl = new AbortController()
+      controllers.add(ctrl)
+      make(
+        first
+          ? () => {
+              timer = setTimeout(() => {
+                if (done || hedged) return
+                hedged = true
+                onHedge()
+                run(false)
+              }, after)
+            }
+          : undefined,
+        ctrl.signal
+      ).then(
         (client) => {
+          controllers.delete(ctrl)
           if (done) {
             closeQuietly(client)
             return
           }
           done = true
           clearTimeout(timer)
+          abortOthers(ctrl)
           resolve(client)
         },
         (err) => {
+          controllers.delete(ctrl)
           running--
-          if (firstErr === undefined) firstErr = err
+          if (firstErr === undefined && !isAbortError(err)) firstErr = err
           if (!done && running === 0) {
             done = true
             clearTimeout(timer)
-            reject(firstErr)
+            abortOthers()
+            reject(firstErr ?? err)
           }
         }
       )
@@ -303,8 +398,9 @@ export async function getClient(account: Account, lane: Lane = 'main'): Promise<
   return attempt
 }
 
-/** 这个账号的操作连接是不是正在连（排队等位置、握手中）。正在连的不要因为「请求超时」就推倒重来 */
-export function isConnecting(accountId: string): boolean {
+/** 这个账号的操作连接是不是正在连（排队等位置、握手中）。支持按 lane 精确查询，避免后台建连拖慢前台恢复 */
+export function isConnecting(accountId: string, lane?: Lane): boolean {
+  if (lane) return !!conns.get(connKey(accountId, lane))?.connecting
   return !!conns.get(accountId)?.connecting || !!conns.get(connKey(accountId, 'bg'))?.connecting
 }
 

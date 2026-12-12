@@ -114,6 +114,9 @@ export type SlotPriority = 0 | 1 | 2
 let busy = 0
 const waiting: Array<{ priority: SlotPriority; go: () => void }> = []
 const room = (priority: SlotPriority): boolean => busy < (priority === 0 ? SLOTS_URGENT : SLOTS_QUIET)
+function makeAbortError(): Error {
+  return Object.assign(new Error('连接已取消'), { name: 'AbortError', code: 'ABORT_ERR' })
+}
 /** 有空位了：按排队顺序（急的在前）放行所有现在能开始的 */
 function release(): void {
   for (let i = 0; i < waiting.length; ) {
@@ -123,17 +126,41 @@ function release(): void {
     } else i++
   }
 }
-export async function withProxySlot<T>(fn: () => Promise<T>, priority: SlotPriority = 0): Promise<T> {
+export async function withProxySlot<T>(fn: () => Promise<T>, priority: SlotPriority = 0, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) throw makeAbortError()
   if (room(priority)) busy++
   else {
-    await new Promise<void>((go) => {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      const entry = {
+        priority,
+        go: () => {
+          if (settled) {
+            busy--
+            release()
+            return
+          }
+          settled = true
+          signal?.removeEventListener('abort', onAbort)
+          resolve()
+        }
+      }
+      const onAbort = (): void => {
+        if (settled) return
+        settled = true
+        const idx = waiting.indexOf(entry)
+        if (idx >= 0) waiting.splice(idx, 1)
+        reject(makeAbortError())
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
       // 插到比自己优先级低的第一个人前面
       const at = waiting.findIndex((w) => w.priority > priority)
-      if (at < 0) waiting.push({ priority, go })
-      else waiting.splice(at, 0, { priority, go })
+      if (at < 0) waiting.push(entry)
+      else waiting.splice(at, 0, entry)
     })
   }
   try {
+    if (signal?.aborted) throw makeAbortError()
     return await fn()
   } finally {
     busy--

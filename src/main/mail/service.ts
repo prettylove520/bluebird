@@ -1,5 +1,10 @@
 // 邮件操作：文件夹、列表、读信、标记、删除、搜索、附件
 
+import { createWriteStream } from 'fs'
+import { rename, rm } from 'fs/promises'
+import { Readable, Transform } from 'stream'
+import { pipeline } from 'stream/promises'
+import { randomUUID } from 'crypto'
 import type { ImapFlow } from 'imapflow'
 import { simpleParser, type AddressObject, type Attachment, type ParsedMail } from 'mailparser'
 import type {
@@ -17,12 +22,13 @@ import { parseInvite } from '../calendar'
 import { dropBackground, withClient, withMailbox, type Lane } from './imap'
 import { isConnectionError } from './errors'
 import { classify, CLASSIFY_HEADERS, parseHeaders } from './classify'
+import { attachPartNumbers, decodeMimeWords, decodeTextBuffer, findPartInInspected, inlineCidImages, inspectBodyStructure, sanitizePart } from './bodystructure'
 import { noteContacts } from '../contacts'
 import { getData } from '../userdata'
 import { app } from 'electron'
-import { join } from 'path'
+import { basename, dirname, join } from 'path'
 import { readJsonSafe, writeJsonSafe } from '../jsonfile'
-import { allCachedLists, getCachedFolders, getCachedList, getFolderUidValidity, loadPreviews, savePreviews, syncFolderUidValidity } from '../cache'
+import { allCachedLists, getCachedDetail, getCachedFolders, getCachedList, getFolderUidValidity, loadPreviews, savePreviews, syncFolderUidValidity } from '../cache'
 
 function mailboxValidity(client: ImapFlow): string {
   const mb = client.mailbox
@@ -665,7 +671,12 @@ async function bodyHas(client: ImapFlow, uids: number[], q: string): Promise<Set
   }
   for (const r of raws) {
     try {
-      const parsed = await simpleParser(r.source, { skipImageLinks: true, skipTextToHtml: true, skipTextLinks: true })
+      const parsed = await simpleParser(r.source, {
+        skipImageLinks: true,
+        skipTextToHtml: true,
+        skipTextLinks: true,
+        maxHtmlLengthToParse: SIMPLE_PARSER_MAX_HTML
+      })
       const text = [parsed.text || '', parsed.html ? htmlToText(parsed.html) : ''].join('\n')
       if (containsTerm(text, q)) ok.add(r.uid)
     } catch {
@@ -1003,7 +1014,12 @@ export async function getPreviews(account: Account, folder: string, uids: number
   for (const r of raws) {
     let snippet = ''
     try {
-      const parsed = await simpleParser(r.source, { skipImageLinks: true, skipTextToHtml: true, skipTextLinks: true })
+      const parsed = await simpleParser(r.source, {
+        skipImageLinks: true,
+        skipTextToHtml: true,
+        skipTextLinks: true,
+        maxHtmlLengthToParse: SIMPLE_PARSER_MAX_HTML
+      })
       snippet = makeSnippet(parsed.text || '')
       // 很多通知邮件只有 HTML 正文，纯文本是空的或者只剩一堆链接
       if (snippet.length < 12 && parsed.html) {
@@ -1037,9 +1053,37 @@ const cacheKey = (accountId: string, folder: string, uid: number): string => `${
 
 // 附件都放在内存里，除了限制封数，还要限制总大小，免得连着打开几封带大附件的邮件就占掉几百兆
 const ATTACHMENT_CACHE_BYTES = 120 * 1024 * 1024
+/** simpleParser 解析 HTML 的最大长度上限，防超大畸形 HTML 阻塞事件循环或 OOM */
+const SIMPLE_PARSER_MAX_HTML = 5 * 1024 * 1024
+/** 超过该体积的邮件在读信时改为基于 BODYSTRUCTURE 仅拉正文与内嵌图，大附件按需流式下载 */
+const STREAM_SPLIT_BYTES = 2 * 1024 * 1024
+/** 整信回落（畸形 BODYSTRUCTURE）的硬上限：超过 20MB 绝不整封拉进内存 */
+const HARD_FULL_FETCH_LIMIT = 20 * 1024 * 1024
+const MAX_HTML_PART_BYTES = 5 * 1024 * 1024
+const MAX_TEXT_PART_BYTES = 2 * 1024 * 1024
+const MAX_INLINE_IMG_BYTES = 2 * 1024 * 1024
+const MAX_INLINE_TOTAL_BYTES = 8 * 1024 * 1024
+const MAX_ICS_BYTES = 400 * 1024
+/** 流式落盘（保存附件 / 导出 .eml）的硬上限 */
+const MAX_ATTACHMENT_DOWNLOAD_BYTES = 250 * 1024 * 1024
+/** 大文件分片拉取块大小：256KB 兼顾低内存占用与代理往返开销 */
+const DOWNLOAD_CHUNK_SIZE = 256 * 1024
+const DETAIL_HEADERS = ['references', 'reply-to', 'list-unsubscribe', 'list-unsubscribe-post']
+
+export interface AttachmentMeta {
+  index: number
+  part?: string
+  filename: string
+  contentType: string
+  size: number
+}
 
 function remember(key: string, atts: Attachment[], uidValidity = ''): void {
   attachmentCache.delete(key)
+  let added = 0
+  for (const a of atts) added += a.size || a.content?.length || 0
+  // 单封邮件附件总大小已超预算就不进内存缓存，避免单封大附件突破上限
+  if (added > ATTACHMENT_CACHE_BYTES) return
   attachmentCache.set(key, { uidValidity, atts })
   const bytes = (): number => {
     let n = 0
@@ -1054,74 +1098,220 @@ function remember(key: string, atts: Attachment[], uidValidity = ''): void {
   }
 }
 
+function formatLimitMb(maxBytes: number): string {
+  const mb = maxBytes / (1024 * 1024)
+  return mb >= 1 ? `${Math.round(mb)} MB` : `${Math.max(1, Math.round(maxBytes / 1024))} KB`
+}
+
+/** 从流中安全读取受字节上限约束的 Buffer（配合 imapflow maxBytes 优雅等待流自然结束，避免提前 destroy 与飞行中 FETCH 竞态） */
+async function readStreamBounded(
+  stream: Readable,
+  maxBytes: number,
+  allowTruncate = false
+): Promise<{ buffer: Buffer; truncated: boolean }> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    let truncated = false
+    let exceeded = false
+    let overBytes = 0
+    let settled = false
+
+    const finishOk = (): void => {
+      if (settled) return
+      settled = true
+      if (exceeded) {
+        reject(new Error(`附件内容超过限制（最大 ${formatLimitMb(maxBytes)}）`))
+        return
+      }
+      resolve({ buffer: Buffer.concat(chunks, total), truncated })
+    }
+    const finishErr = (err: Error): void => {
+      if (settled) return
+      settled = true
+      if (!stream.destroyed) stream.destroy()
+      reject(err)
+    }
+
+    stream.on('data', (raw: Buffer | string) => {
+      if (settled) return
+      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
+      if (exceeded) {
+        overBytes += chunk.length
+        if (overBytes > 4096) finishErr(new Error(`附件内容超过限制（最大 ${formatLimitMb(maxBytes)}）`))
+        return
+      }
+      if (total + chunk.length > maxBytes) {
+        if (allowTruncate) {
+          const need = maxBytes - total
+          if (need > 0) {
+            chunks.push(chunk.subarray(0, need))
+            total += need
+          }
+          truncated = true
+          overBytes += chunk.length - Math.max(0, need)
+          // 上游通常已通过 maxBytes + 1 限流并马上触发 end；仅在上游未限流持续涌入时兜底销毁
+          if (overBytes > 4096) {
+            finishOk()
+            if (!stream.destroyed) stream.destroy()
+          }
+          return
+        }
+        // 非截断模式：优先等待 imapflow LimitedPassthrough 在 maxBytes + 1 处优雅 end 再报错，避免中断飞行中 FETCH
+        exceeded = true
+        overBytes += total + chunk.length - maxBytes
+        if (overBytes > 4096) finishErr(new Error(`附件内容超过限制（最大 ${formatLimitMb(maxBytes)}）`))
+        return
+      }
+      chunks.push(chunk)
+      total += chunk.length
+    })
+
+    stream.once('end', finishOk)
+    // 持续监听 error，防止 settled 后 destroy 引发未捕获事件
+    stream.on('error', (err: Error) => finishErr(err))
+    stream.once('close', () => {
+      if (!settled) {
+        if (exceeded) finishErr(new Error(`附件内容超过限制（最大 ${formatLimitMb(maxBytes)}）`))
+        else finishErr(new Error('下载连接意外中断'))
+      }
+    })
+  })
+}
+
+/** 通过 IMAP FETCH 分片流式拉取指定 Part 到受限 Buffer（必须在 withMailbox 锁内完成消费） */
+async function downloadPartBuffer(
+  client: ImapFlow,
+  uid: number,
+  part: string,
+  maxBytes: number,
+  allowTruncate = false,
+  chunkSize = 64 * 1024
+): Promise<{ buffer: Buffer; truncated: boolean; contentType?: string; charset?: string; filename?: string } | undefined> {
+  const dl = await client.download(String(uid), part, {
+    uid: true,
+    chunkSize,
+    maxBytes: maxBytes + 1
+  })
+  if (!dl || !dl.content) return undefined
+  const { buffer, truncated } = await readStreamBounded(dl.content, maxBytes, allowTruncate)
+  return {
+    buffer,
+    truncated,
+    contentType: dl.meta?.contentType,
+    charset: dl.meta?.charset,
+    filename: dl.meta?.filename
+  }
+}
+
+/** 将可读流带字节上限原子写入目标文件：先写同目录 .bbtmp，成功后再原子 rename，失败必清理临时文件并在中途强中断时通知回收连接 */
+async function writeStreamAtomic(readable: Readable, destPath: string, maxBytes: number, onAbort?: () => void): Promise<number> {
+  const tmp = join(dirname(destPath), `.${basename(destPath)}.${randomUUID().slice(0, 8)}.bbtmp`)
+  let written = 0
+  const limiter = new Transform({
+    transform(chunk: Buffer | string, _enc, cb) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      written += buf.length
+      if (written > maxBytes) {
+        cb(new Error(`文件超过大小限制（最大 ${formatLimitMb(maxBytes)}）`))
+        return
+      }
+      cb(null, buf)
+    }
+  })
+
+  try {
+    await pipeline(readable, limiter, createWriteStream(tmp))
+    try {
+      await rename(tmp, destPath)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+        await new Promise((r) => setTimeout(r, 60))
+        await rename(tmp, destPath)
+      } else {
+        throw err
+      }
+    }
+    return written
+  } catch (err) {
+    const abortedMidStream = !readable.readableEnded
+    if (!readable.destroyed) readable.destroy()
+    if (abortedMidStream) {
+      onAbort?.()
+      // 非网络断线（如超过 250MB 上限、磁盘满或无写权限）主动关闭脏连接时标 noRetry，避免 withMailbox 重连重复下载第二遍
+      if (!isConnectionError(err) && err && typeof err === 'object') {
+        Object.assign(err, { noRetry: true })
+      }
+    }
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
+}
+
 function addrs(v?: AddressObject | AddressObject[]): Address[] {
   if (!v) return []
   const arr = Array.isArray(v) ? v : [v]
   return arr.flatMap((o) => o.value.map((a) => ({ name: a.name || '', address: a.address || '' })))
 }
 
+function envAddrs(list?: { name?: string; address?: string }[]): Address[] {
+  return (list || []).map((a) => ({
+    name: decodeMimeWords(a.name || ''),
+    address: a.address || ''
+  }))
+}
+
 const REMOTE_IMG =
   /<(?:img|source|input|iframe)\b[^<>]{0,2048}(?:\bsrc|\bsrcset)\s*=\s*["']?\s*(?:https?:)?\/\/|<video\b[^<>]{0,2048}\bposter\s*=\s*["']?\s*(?:https?:)?\/\/|<link\b[^<>]{0,2048}\bhref\s*=\s*["']?\s*(?:https?:)?\/\/|\b(?:url|(?:-[a-z0-9-]+-)?image-set)\s*\(\s*["']?\s*(?:https?:)?\/\/|@import\s+(?:url\s*\(\s*)?["']?\s*(?:https?:)?\/\/|\bbackground\s*=\s*["']?\s*(?:https?:)?\/\//i
 
-/** 把真正的附件挑出来（排除正文里内嵌显示的图片） */
-function visibleAttachments(parsed: ParsedMail): AttachmentInfo[] {
-  return parsed.attachments
-    .map((a, index) => ({ a, index }))
-    .filter(({ a }) => !(a.related && a.contentDisposition !== 'attachment'))
-    .map(({ a, index }) => ({
-      index,
-      filename: a.filename || `附件${index + 1}`,
-      contentType: a.contentType,
-      size: a.size
-    }))
+/** 把真正的附件挑出来（排除正文里内嵌显示的图片），统一使用 0-based 连续下标与 BODYSTRUCTURE 对齐 */
+function extractVisibleAttachments(parsed: ParsedMail): Attachment[] {
+  return parsed.attachments.filter((a) => !(a.related && a.contentDisposition !== 'attachment'))
 }
 
-/** 邮件太大就不提前取（预取是白送的，不值得为它下载一个大附件） */
-export const PREFETCH_MAX_BYTES = 2 * 1024 * 1024
+function visibleAttachments(parsed: ParsedMail): AttachmentInfo[] {
+  return extractVisibleAttachments(parsed).map((a, index) => ({
+    index,
+    filename: a.filename || `附件${index + 1}`,
+    contentType: a.contentType,
+    size: a.size
+  }))
+}
 
-export async function getMessage(
-  account: Account,
+function sameAddressSet(a: Address[], b: Address[]): boolean {
+  if (a.length !== b.length) return false
+  const sa = new Set(a.map((x) => x.address.trim().toLowerCase()).filter(Boolean))
+  const sb = new Set(b.map((x) => x.address.trim().toLowerCase()).filter(Boolean))
+  if (sa.size !== sb.size) return false
+  for (const v of sa) if (!sb.has(v)) return false
+  return true
+}
+
+function buildDetailFromParsed(
+  accountId: string,
   folder: string,
   uid: number,
-  markSeen = true,
-  opts: { lane?: Lane; maxSize?: number } = {}
-): Promise<MessageDetail> {
-  const { source, flags, uidValidity } = await withMailbox(
-    account,
-    folder,
-    async (client) => {
-      const validity = mailboxValidity(client)
-      if (handleFolderUidValidity(account.id, folder, validity)) {
-        throw new Error('该文件夹的邮件索引已更新，请刷新列表后重新打开')
-      }
-      if (opts.maxSize) {
-        const meta = await client.fetchOne(String(uid), { uid: true, size: true }, { uid: true })
-        if (meta && meta.size && meta.size > opts.maxSize) throw new Error('邮件太大，不提前取')
-      }
-      const msg = await client.fetchOne(String(uid), { uid: true, flags: true, source: true }, { uid: true })
-      if (!msg || !msg.source) throw new Error('这封邮件已经不存在了（可能已在别处被删除或移动）')
-      return { source: msg.source, flags: msg.flags, uidValidity: validity }
-    },
-    opts.lane ?? 'main'
-  )
-  // 已读标记不用等：正文取回来就先给界面，标记在后面悄悄补上（少一次和服务器来回）
-  if (markSeen && !flags?.has('\\Seen')) markSeenSoon(account, folder, uid, uidValidity)
-
-  // mailparser 默认会把正文里 cid: 引用的内嵌图片替换成 data: 地址
-  const parsed = await simpleParser(source)
-  remember(cacheKey(account.id, folder, uid), parsed.attachments, uidValidity)
-
+  uidValidity: string,
+  flags: Set<string> | undefined,
+  parsed: ParsedMail,
+  bodyStructure?: unknown
+): MessageDetail {
   const html = typeof parsed.html === 'string' ? parsed.html : undefined
   const refs = parsed.references ? (Array.isArray(parsed.references) ? parsed.references : [parsed.references]) : []
   const unsub = unsubscribeInfo(parsed)
-  // 会议邀请：日历内容一般作为 text/calendar 附在邮件里
+  // 会议邀请：日历内容一般作为 text/calendar 附在邮件里，使用 decodeTextBuffer 兼容 GBK/GB18030
   const cal = parsed.attachments.find((a) => /^text\/calendar/i.test(a.contentType) || /\.ics$/i.test(a.filename || ''))
-  const ics = cal ? cal.content.toString('utf8') : undefined
+  const ics = cal ? decodeTextBuffer(cal.content) : undefined
   const parsedInvite = ics ? parseInvite(ics) : undefined
+  const visible = visibleAttachments(parsed)
+  const attachments = bodyStructure
+    ? attachPartNumbers(visible, inspectBodyStructure(bodyStructure as Parameters<typeof inspectBodyStructure>[0]).attachments)
+    : visible
 
   return {
     uid,
-    accountId: account.id,
+    accountId,
     folder,
     uidValidity: uidValidity || undefined,
     subject: parsed.subject || '',
@@ -1135,7 +1325,7 @@ export async function getMessage(
     html,
     text: parsed.text || '',
     hasRemoteImages: !!html && REMOTE_IMG.test(html),
-    attachments: visibleAttachments(parsed),
+    attachments,
     flagged: !!flags?.has('\\Flagged'),
     unsubscribe: unsub ? (unsub.oneClick && unsub.url ? 'oneclick' : unsub.mailto ? 'mail' : 'link') : undefined,
     unsubscribeInfo: unsub,
@@ -1145,17 +1335,264 @@ export async function getMessage(
   }
 }
 
+/** 邮件太大就不提前取（预取是白送的，不值得为它下载一个大附件） */
+export const PREFETCH_MAX_BYTES = 2 * 1024 * 1024
+
+export async function getMessage(
+  account: Account,
+  folder: string,
+  uid: number,
+  markSeen = true,
+  opts: { lane?: Lane; maxSize?: number } = {}
+): Promise<MessageDetail> {
+  const cachedSize = getCachedList(account.id, folder)?.messages.find((m) => m.uid === uid)?.size || 0
+  const canFastFetch = cachedSize > 0 && cachedSize <= STREAM_SPLIT_BYTES && (!opts.maxSize || cachedSize <= opts.maxSize)
+
+  type FetchOutcome =
+    | {
+        mode: 'full'
+        source: Buffer
+        flags?: Set<string>
+        uidValidity: string
+        bodyStructure?: unknown
+      }
+    | {
+        mode: 'stream'
+        detail: MessageDetail
+        flags?: Set<string>
+        uidValidity: string
+      }
+
+  const outcome = await withMailbox<FetchOutcome>(
+    account,
+    folder,
+    async (client) => {
+      const validity = mailboxValidity(client)
+      if (handleFolderUidValidity(account.id, folder, validity)) {
+        throw new Error('该文件夹的邮件索引已更新，请刷新列表后重新打开')
+      }
+
+      // 快轨：本地列表已知该邮件 <= 2MB，一次 FETCH 直接拉齐正文与 BODYSTRUCTURE（0 额外 RTT）
+      if (canFastFetch) {
+        const msg = await client.fetchOne(
+          String(uid),
+          { uid: true, flags: true, size: true, bodyStructure: true, source: true },
+          { uid: true }
+        )
+        if (!msg || !msg.source) throw new Error('这封邮件已经不存在了（可能已在别处被删除或移动）')
+        return { mode: 'full', source: msg.source, flags: msg.flags, uidValidity: validity, bodyStructure: msg.bodyStructure }
+      }
+
+      // 轻量探测：未知大小或 > 2MB 时先拉元数据与 BODYSTRUCTURE
+      const fetchMeta = async (withHeaders: boolean) =>
+        client.fetchOne(
+          String(uid),
+          {
+            uid: true,
+            flags: true,
+            size: true,
+            internalDate: true,
+            envelope: true,
+            bodyStructure: true,
+            ...(withHeaders ? { headers: DETAIL_HEADERS } : {})
+          },
+          { uid: true }
+        )
+
+      let meta: Awaited<ReturnType<typeof fetchMeta>>
+      if (noHeaderFetch.has(account.id)) {
+        meta = await fetchMeta(false)
+      } else {
+        try {
+          meta = await fetchMeta(true)
+        } catch (err) {
+          if (isConnectionError(err)) throw err
+          noHeaderFetch.add(account.id)
+          meta = await fetchMeta(false)
+        }
+      }
+      if (!meta) throw new Error('这封邮件已经不存在了（可能已在别处被删除或移动）')
+      const totalSize = meta.size || 0
+      if (opts.maxSize && totalSize > opts.maxSize) throw new Error('邮件太大，不提前取')
+
+      // 小邮件（<= 2MB）：同一连接直接拉整信走 simpleParser，保完全兼容
+      if (!totalSize || totalSize <= STREAM_SPLIT_BYTES) {
+        const msg = await client.fetchOne(String(uid), { uid: true, flags: true, source: true }, { uid: true })
+        if (!msg || !msg.source) throw new Error('这封邮件已经不存在了（可能已在别处被删除或移动）')
+        return { mode: 'full', source: msg.source, flags: msg.flags ?? meta.flags, uidValidity: validity, bodyStructure: meta.bodyStructure }
+      }
+
+      // 大邮件（> 2MB）：仅按 BODYSTRUCTURE 拉取正文、小内嵌图片与 .ics，不下载大附件任何字节
+      const inspected = inspectBodyStructure(meta.bodyStructure)
+
+      let html = ''
+      let htmlUsed = 0
+      for (const p of inspected.htmlParts) {
+        const remain = MAX_HTML_PART_BYTES - htmlUsed
+        if (remain <= 0) break
+        const dl = await downloadPartBuffer(client, uid, p.part, remain, true, 64 * 1024)
+        if (!dl || !dl.buffer.length) continue
+        htmlUsed += dl.buffer.length
+        const piece = decodeTextBuffer(dl.buffer, dl.charset || p.charset)
+        html = html ? `${html}\n${piece}` : piece
+      }
+
+      let text = ''
+      let textUsed = 0
+      for (const p of inspected.textParts) {
+        const remain = MAX_TEXT_PART_BYTES - textUsed
+        if (remain <= 0) break
+        const dl = await downloadPartBuffer(client, uid, p.part, remain, true, 64 * 1024)
+        if (!dl || !dl.buffer.length) continue
+        textUsed += dl.buffer.length
+        const piece = decodeTextBuffer(dl.buffer, dl.charset || p.charset)
+        text = text ? `${text}\n${piece}` : piece
+      }
+
+      // 若邮件结构畸形导致正文与附件均为空，仅在 <= 20MB 时回落整信解析，超 20MB 拒绝整信拉取防 OOM
+      if (!html && !text && !inspected.attachments.length) {
+        if (totalSize <= HARD_FULL_FETCH_LIMIT) {
+          const msg = await client.fetchOne(String(uid), { uid: true, flags: true, source: true }, { uid: true })
+          if (msg && msg.source) {
+            return { mode: 'full', source: msg.source, flags: msg.flags ?? meta.flags, uidValidity: validity, bodyStructure: meta.bodyStructure }
+          }
+        } else {
+          text = '这封邮件体积超过 20 MB 且结构特殊，已跳过整封载入以防内存占用过高。你可以点击「导出 .eml」用外部工具查看完整内容。'
+        }
+      }
+
+      // 按需拉取 HTML 中引用到的内嵌 cid: 位图（限制单张 2MB / 总量 8MB）；未被 HTML 引用的带 Content-ID 图片补回附件栏避免丢失
+      const unreferencedInline: AttachmentInfo[] = []
+      if (inspected.inlineImages.length) {
+        const lowerHtml = html ? html.toLowerCase() : ''
+        const hasCidInHtml = !!html && /cid:/i.test(html)
+        const cidMap = new Map<string, { contentType: string; content: Buffer }>()
+        let imgTotal = 0
+        for (const img of inspected.inlineImages) {
+          const cidLower = (img.contentId || '').toLowerCase()
+          const referenced =
+            hasCidInHtml &&
+            !!cidLower &&
+            (lowerHtml.includes(cidLower) || lowerHtml.includes(encodeURIComponent(cidLower).toLowerCase()))
+          if (!referenced) {
+            const ext = img.type.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'img'
+            unreferencedInline.push({
+              index: inspected.attachments.length + unreferencedInline.length,
+              part: img.part,
+              filename: img.filename || `图片${unreferencedInline.length + 1}.${ext}`,
+              contentType: img.type,
+              size: img.size
+            })
+            continue
+          }
+          if (!img.contentId || img.size > MAX_INLINE_IMG_BYTES) continue
+          if (imgTotal + img.size > MAX_INLINE_TOTAL_BYTES) continue
+          const allow = Math.min(MAX_INLINE_IMG_BYTES, MAX_INLINE_TOTAL_BYTES - imgTotal)
+          if (allow <= 0) break
+          try {
+            const dl = await downloadPartBuffer(client, uid, img.part, allow, false, 64 * 1024)
+            if (dl && dl.buffer.length) {
+              imgTotal += dl.buffer.length
+              cidMap.set(img.contentId, { contentType: dl.contentType || img.type, content: dl.buffer })
+            }
+          } catch {
+            // 单张内嵌图片超限或损坏不影响正文阅读
+          }
+        }
+        if (cidMap.size) html = inlineCidImages(html, cidMap)
+      }
+
+      // 纯 HTML 大邮件同步派生纯文本，保持快捷回复纯文本引用等能力与 simpleParser 轨一致
+      if (!text && html) text = htmlToText(html)
+
+      // 若带会议邀请（.ics），按需拉取并用 decodeTextBuffer 兼容 GBK
+      let ics: string | undefined
+      let parsedInvite: ReturnType<typeof parseInvite> | undefined
+      if (inspected.calendarPart && inspected.calendarPart.size <= MAX_ICS_BYTES) {
+        try {
+          const dl = await downloadPartBuffer(client, uid, inspected.calendarPart.part, MAX_ICS_BYTES, false, 64 * 1024)
+          if (dl && dl.buffer.length) {
+            ics = decodeTextBuffer(dl.buffer, dl.charset || inspected.calendarPart.charset)
+            parsedInvite = parseInvite(ics)
+          }
+        } catch {
+          // 忽略异常日历分片
+        }
+      }
+
+      const headersMap = meta.headers ? parseHeaders(meta.headers) : {}
+      const refs = trimRefs([
+        ...new Set([...messageIds(headersMap['references']), ...messageIds(meta.envelope?.inReplyTo)])
+      ])
+      const unsub = unsubscribeInfoFromHeaders((k) => headersMap[k] || '')
+      const rawDate = meta.envelope?.date || meta.internalDate
+      const dObj = rawDate ? new Date(rawDate) : new Date()
+      const isoDate = Number.isNaN(dObj.getTime()) ? new Date().toISOString() : dObj.toISOString()
+      const fromList = envAddrs(meta.envelope?.from)
+      const envReplyTo = envAddrs(meta.envelope?.replyTo)
+      // RFC 3501 §7.4.2：原邮件无 Reply-To 时 IMAP ENVELOPE 会自动填 From，需以真实 Reply-To 头为准防止「已发送」回复自己
+      const replyToList = meta.headers
+        ? (headersMap['reply-to'] || '').trim()
+          ? envReplyTo
+          : []
+        : sameAddressSet(envReplyTo, fromList)
+          ? []
+          : envReplyTo
+
+      const detail: MessageDetail = {
+        uid,
+        accountId: account.id,
+        folder,
+        uidValidity: validity || undefined,
+        subject: decodeMimeWords(meta.envelope?.subject || ''),
+        from: fromList,
+        to: envAddrs(meta.envelope?.to),
+        cc: envAddrs(meta.envelope?.cc),
+        replyTo: replyToList,
+        date: isoDate,
+        messageId: messageIds(meta.envelope?.messageId)[0] || meta.envelope?.messageId,
+        references: refs,
+        html: html || undefined,
+        text,
+        hasRemoteImages: !!html && REMOTE_IMG.test(html),
+        attachments: [
+          ...inspected.attachments.map(({ index, part, filename, contentType, size }) => ({
+            index,
+            part,
+            filename,
+            contentType,
+            size
+          })),
+          ...unreferencedInline
+        ],
+        flagged: !!meta.flags?.has('\\Flagged'),
+        unsubscribe: unsub ? (unsub.oneClick && unsub.url ? 'oneclick' : unsub.mailto ? 'mail' : 'link') : undefined,
+        unsubscribeInfo: unsub,
+        invite: parsedInvite?.invite,
+        inviteIcs: parsedInvite ? ics : undefined,
+        v: DETAIL_VERSION
+      }
+      return { mode: 'stream', detail, flags: meta.flags, uidValidity: validity }
+    },
+    opts.lane ?? 'main'
+  )
+
+  // 已读标记不用等：正文取回来就先给界面，标记在后面悄悄补上（少一次和服务器来回）
+  if (markSeen && !outcome.flags?.has('\\Seen')) markSeenSoon(account, folder, uid, outcome.uidValidity)
+
+  if (outcome.mode === 'stream') return outcome.detail
+
+  // mailparser 默认会把正文里 cid: 引用的内嵌图片替换成 data: 地址
+  const parsed = await simpleParser(outcome.source, { maxHtmlLengthToParse: SIMPLE_PARSER_MAX_HTML })
+  remember(cacheKey(account.id, folder, uid), extractVisibleAttachments(parsed), outcome.uidValidity)
+  return buildDetailFromParsed(account.id, folder, uid, outcome.uidValidity, outcome.flags, parsed, outcome.bodyStructure)
+}
+
 /**
  * 订阅邮件一般会在邮件头里写明退订方式（List-Unsubscribe）：一个网址、一个邮箱地址，或者两个都有。
  * 如果还带着 List-Unsubscribe-Post，说明这个网址支持「一键退订」，不用打开网页。
  */
-function unsubscribeInfo(parsed: ParsedMail): { url?: string; mailto?: string; oneClick: boolean } | undefined {
-  const lines = (parsed as unknown as { headerLines?: { key: string; line: string }[] }).headerLines || []
-  const value = (key: string): string =>
-    (lines.find((l) => l.key === key)?.line || '')
-      .replace(/^[^:]*:/, '')
-      .replace(/\r?\n[ \t]+/g, ' ')
-      .trim()
+function unsubscribeInfoFromHeaders(value: (key: string) => string): { url?: string; mailto?: string; oneClick: boolean } | undefined {
   const raw = value('list-unsubscribe')
   if (!raw) return undefined
   const targets = (raw.match(/<[^<>]+>/g) || []).map((t) => t.slice(1, -1).replace(/\s+/g, ''))
@@ -1166,40 +1603,365 @@ function unsubscribeInfo(parsed: ParsedMail): { url?: string; mailto?: string; o
   return { url, mailto, oneClick }
 }
 
-/** 取邮件原文（.eml 的内容），不改变已读状态 */
-export async function getRawMessage(account: Account, folder: string, uid: number): Promise<Buffer> {
-  return withMailbox(account, folder, async (client) => {
-    if (handleFolderUidValidity(account.id, folder, mailboxValidity(client))) {
-      throw new Error('该文件夹的邮件索引已更新，请刷新列表后重试')
-    }
-    const msg = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true })
-    if (!msg || !msg.source) throw new Error('这封邮件已经不存在了（可能已在别处被删除或移动）')
-    return msg.source
-  })
+function unsubscribeInfo(parsed: ParsedMail): { url?: string; mailto?: string; oneClick: boolean } | undefined {
+  const lines = (parsed as unknown as { headerLines?: { key: string; line: string }[] }).headerLines || []
+  const value = (key: string): string =>
+    (lines.find((l) => l.key === key)?.line || '')
+      .replace(/^[^:]*:/, '')
+      .replace(/\r?\n[ \t]+/g, ' ')
+      .trim()
+  return unsubscribeInfoFromHeaders(value)
 }
 
-/** 取附件内容；缓存里没有或 UIDVALIDITY 已变化就重新下载这封邮件 */
-export async function getAttachment(account: Account, folder: string, uid: number, index: number): Promise<Attachment> {
-  const key = cacheKey(account.id, folder, uid)
-  const knownValidity = getFolderUidValidity(account.id, folder)
+function pickAttachmentFromCache(atts: Attachment[], index: number, expectedFilename?: string): Attachment | undefined {
+  const byIdx = atts[index]
+  const want = (expectedFilename || '').trim().toLowerCase()
+  if (byIdx && (!want || (byIdx.filename || '').trim().toLowerCase() === want)) return byIdx
+  if (want) {
+    const byName = atts.find((a) => (a.filename || '').trim().toLowerCase() === want)
+    if (byName) return byName
+  }
+  return byIdx
+}
+
+function getCachedAttachmentHit(
+  accountId: string,
+  folder: string,
+  uid: number,
+  index: number,
+  expectedFilename?: string
+): Attachment | undefined {
+  const key = cacheKey(accountId, folder, uid)
+  const knownValidity = getFolderUidValidity(accountId, folder)
   const hit = attachmentCache.get(key)
-  let atts = hit && (!knownValidity || hit.uidValidity === knownValidity) ? hit.atts : undefined
-  if (!atts) {
-    const { source, uidValidity } = await withMailbox(account, folder, async (client) => {
+  if (!hit || (knownValidity && hit.uidValidity !== knownValidity)) return undefined
+  return pickAttachmentFromCache(hit.atts, index, expectedFilename)
+}
+
+function getCachedDetailAttachment(
+  accountId: string,
+  folder: string,
+  uid: number,
+  index: number,
+  expectedFilename?: string,
+  validPart?: string
+): AttachmentInfo | undefined {
+  const detail = getCachedDetail(accountId, folder, uid)
+  if (!detail) return undefined
+  if (validPart) {
+    const byPart = detail.attachments.find((a) => a.part === validPart)
+    if (byPart) return byPart
+  }
+  const byIdx = detail.attachments.find((a) => a.index === index)
+  const want = (expectedFilename || '').trim().toLowerCase()
+  if (byIdx && (!want || (byIdx.filename || '').trim().toLowerCase() === want)) return byIdx
+  if (want) {
+    const byName = detail.attachments.find((a) => (a.filename || '').trim().toLowerCase() === want)
+    if (byName) return byName
+  }
+  return byIdx
+}
+
+function matchInspectedAttachment(
+  inspected: ReturnType<typeof inspectBodyStructure>,
+  index: number,
+  validPart?: string,
+  expectedFilename?: string
+): { part: string; filename: string; contentType: string; size: number; charset?: string } | undefined {
+  if (validPart) {
+    const byPart = findPartInInspected(inspected, validPart)
+    if (byPart) return byPart
+  }
+  const want = (expectedFilename || '').trim().toLowerCase()
+  const byIdx = inspected.attachments[index]
+  if (byIdx && (!want || byIdx.filename.trim().toLowerCase() === want)) return byIdx
+  if (want) {
+    const byName = inspected.attachments.find((a) => a.filename.trim().toLowerCase() === want)
+    if (byName) return byName
+    const imgByName = inspected.inlineImages.find((a) => (a.filename || '').trim().toLowerCase() === want)
+    if (imgByName) return findPartInInspected(inspected, imgByName.part)
+  }
+  // 无 expectedFilename 时允许直接按连续 0-based 下标命中
+  return want ? undefined : byIdx
+}
+
+function pickFromParsedFallback(parsed: ParsedMail, index: number, expectedFilename?: string): Attachment | undefined {
+  const visible = extractVisibleAttachments(parsed)
+  const want = (expectedFilename || '').trim().toLowerCase()
+  if (want) {
+    const byVisIdx = visible[index]
+    if (byVisIdx && (byVisIdx.filename || '').trim().toLowerCase() === want) return byVisIdx
+    const byVisName = visible.find((a) => (a.filename || '').trim().toLowerCase() === want)
+    if (byVisName) return byVisName
+    // 兼容旧版草稿中按 parsed.attachments 原始下标保存的附件
+    const byRawIdx = parsed.attachments[index]
+    if (byRawIdx && (byRawIdx.filename || '').trim().toLowerCase() === want) return byRawIdx
+    const byRawName = parsed.attachments.find((a) => (a.filename || '').trim().toLowerCase() === want)
+    if (byRawName) return byRawName
+  }
+  return visible[index] || parsed.attachments[index]
+}
+
+/** 获取附件元数据（文件名、类型、体积、IMAP part）：优先零流量命中缓存或仅拉 BODYSTRUCTURE */
+export async function getAttachmentMeta(
+  account: Account,
+  folder: string,
+  uid: number,
+  index: number,
+  hintPart?: string,
+  expectedFilename?: string
+): Promise<AttachmentMeta> {
+  const validPart = sanitizePart(hintPart)
+  const mem = getCachedAttachmentHit(account.id, folder, uid, index, expectedFilename)
+  const disk = getCachedDetailAttachment(account.id, folder, uid, index, expectedFilename, validPart)
+  if (mem) {
+    return {
+      index,
+      part: validPart || sanitizePart(disk?.part),
+      filename: mem.filename || disk?.filename || expectedFilename || `附件${index + 1}`,
+      contentType: mem.contentType || disk?.contentType || 'application/octet-stream',
+      size: mem.size || mem.content?.length || disk?.size || 0
+    }
+  }
+  if (disk) {
+    return {
+      index: disk.index,
+      part: validPart || sanitizePart(disk.part),
+      filename: disk.filename || expectedFilename || `附件${index + 1}`,
+      contentType: disk.contentType || 'application/octet-stream',
+      size: disk.size || 0
+    }
+  }
+
+  return withMailbox(
+    account,
+    folder,
+    async (client) => {
       const validity = mailboxValidity(client)
       if (handleFolderUidValidity(account.id, folder, validity)) {
         throw new Error('该文件夹的邮件索引已更新，请刷新列表后重试')
       }
-      const msg = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true })
-      if (!msg || !msg.source) throw new Error('这封邮件已经不存在了')
-      return { source: msg.source, uidValidity: validity }
-    })
-    atts = (await simpleParser(source)).attachments
-    remember(key, atts, uidValidity)
+      const msg = await client.fetchOne(String(uid), { uid: true, size: true, bodyStructure: true }, { uid: true })
+      if (!msg) throw new Error('这封邮件已经不存在了')
+      const inspected = inspectBodyStructure(msg.bodyStructure)
+      const hit = matchInspectedAttachment(inspected, index, validPart, expectedFilename)
+      if (hit) {
+        return {
+          index,
+          part: hit.part,
+          filename: hit.filename,
+          contentType: hit.contentType,
+          size: hit.size
+        }
+      }
+      // 兜底：结构畸形或旧草稿下标漂移时，仅在 <= 20MB 整信解析
+      if ((msg.size || 0) > HARD_FULL_FETCH_LIMIT) throw new Error('找不到这个附件（邮件体积过大且结构异常）')
+      const full = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true })
+      if (!full || !full.source) throw new Error('这封邮件已经不存在了')
+      const parsed = await simpleParser(full.source, { maxHtmlLengthToParse: SIMPLE_PARSER_MAX_HTML })
+      remember(cacheKey(account.id, folder, uid), extractVisibleAttachments(parsed), validity)
+      const att = pickFromParsedFallback(parsed, index, expectedFilename)
+      if (!att) throw new Error('找不到这个附件')
+      return {
+        index,
+        filename: att.filename || `附件${index + 1}`,
+        contentType: att.contentType || 'application/octet-stream',
+        size: att.size || att.content?.length || 0
+      }
+    },
+    'bg'
+  )
+}
+
+/** 流式下载单个附件并原子落盘（优先走内存缓存或 IMAP Part 分片流，支持最高 250MB 零 OOM） */
+export async function saveAttachmentToFile(
+  account: Account,
+  folder: string,
+  uid: number,
+  index: number,
+  destPath: string,
+  hintPart?: string,
+  expectedFilename?: string
+): Promise<void> {
+  const validPart = sanitizePart(hintPart)
+  const mem = getCachedAttachmentHit(account.id, folder, uid, index, expectedFilename)
+  if (mem) {
+    await writeStreamAtomic(Readable.from([mem.content]), destPath, MAX_ATTACHMENT_DOWNLOAD_BYTES)
+    return
   }
-  const att = atts[index]
-  if (!att) throw new Error('找不到这个附件')
-  return att
+
+  const diskPart = validPart || sanitizePart(getCachedDetailAttachment(account.id, folder, uid, index, expectedFilename)?.part)
+
+  await withMailbox(
+    account,
+    folder,
+    async (client) => {
+      const validity = mailboxValidity(client)
+      if (handleFolderUidValidity(account.id, folder, validity)) {
+        throw new Error('该文件夹的邮件索引已更新，请刷新列表后重试')
+      }
+
+      const tryStreamPart = async (part: string): Promise<boolean> => {
+        const dl = await client.download(String(uid), part, {
+          uid: true,
+          chunkSize: DOWNLOAD_CHUNK_SIZE,
+          maxBytes: MAX_ATTACHMENT_DOWNLOAD_BYTES + 1
+        })
+        if (!dl || !dl.content) return false
+        await writeStreamAtomic(dl.content, destPath, MAX_ATTACHMENT_DOWNLOAD_BYTES, () => client.close())
+        return true
+      }
+
+      if (diskPart && (await tryStreamPart(diskPart))) return
+
+      // 缓存未命中或缓存 part 失效：向服务器拉一次轻量 BODYSTRUCTURE
+      const msg = await client.fetchOne(String(uid), { uid: true, size: true, bodyStructure: true }, { uid: true })
+      if (!msg) throw new Error('这封邮件已经不存在了')
+      const inspected = inspectBodyStructure(msg.bodyStructure)
+      const hit = matchInspectedAttachment(inspected, index, validPart, expectedFilename)
+      if (hit?.part && hit.part !== diskPart && (await tryStreamPart(hit.part))) return
+
+      // 兜底：无可用 BODYSTRUCTURE part 时，仅 <= 20MB 回落整信解析
+      if ((msg.size || 0) > HARD_FULL_FETCH_LIMIT) {
+        throw new Error('该邮件结构异常且超过 20 MB，无法安全提取附件，请尝试导出 .eml')
+      }
+      const full = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true })
+      if (!full || !full.source) throw new Error('这封邮件已经不存在了')
+      const parsed = await simpleParser(full.source, { maxHtmlLengthToParse: SIMPLE_PARSER_MAX_HTML })
+      remember(cacheKey(account.id, folder, uid), extractVisibleAttachments(parsed), validity)
+      const att = pickFromParsedFallback(parsed, index, expectedFilename)
+      if (!att) throw new Error('找不到这个附件')
+      await writeStreamAtomic(Readable.from([att.content]), destPath, MAX_ATTACHMENT_DOWNLOAD_BYTES)
+    },
+    'bg'
+  )
+}
+
+/** 按字节上限流式读取单个附件到 Buffer（用于图片/文本预览与转发附件；超限时优雅限流防 OOM） */
+export async function getAttachmentBuffer(
+  account: Account,
+  folder: string,
+  uid: number,
+  index: number,
+  opts: { maxBytes: number; allowTruncate?: boolean; part?: string; expectedFilename?: string; lane?: Lane }
+): Promise<{ filename: string; contentType: string; charset?: string; content: Buffer; truncated: boolean }> {
+  const validPart = sanitizePart(opts.part)
+  const mem = getCachedAttachmentHit(account.id, folder, uid, index, opts.expectedFilename)
+  if (mem) {
+    if (mem.content.length > opts.maxBytes) {
+      if (opts.allowTruncate) {
+        return {
+          filename: mem.filename || opts.expectedFilename || `附件${index + 1}`,
+          contentType: mem.contentType || 'application/octet-stream',
+          content: mem.content.subarray(0, opts.maxBytes),
+          truncated: true
+        }
+      }
+      throw new Error(`附件内容超过限制（最大 ${formatLimitMb(opts.maxBytes)}）`)
+    }
+    return {
+      filename: mem.filename || opts.expectedFilename || `附件${index + 1}`,
+      contentType: mem.contentType || 'application/octet-stream',
+      content: mem.content,
+      truncated: false
+    }
+  }
+
+  const disk = getCachedDetailAttachment(account.id, folder, uid, index, opts.expectedFilename, validPart)
+  const preferredPart = validPart || sanitizePart(disk?.part)
+  const chunkSize = opts.maxBytes <= 512 * 1024 ? 64 * 1024 : DOWNLOAD_CHUNK_SIZE
+
+  return withMailbox(
+    account,
+    folder,
+    async (client) => {
+      const validity = mailboxValidity(client)
+      if (handleFolderUidValidity(account.id, folder, validity)) {
+        throw new Error('该文件夹的邮件索引已更新，请刷新列表后重试')
+      }
+
+      const tryPart = async (part: string, fallbackName?: string, fallbackType?: string, fallbackCharset?: string) => {
+        const dl = await downloadPartBuffer(client, uid, part, opts.maxBytes, !!opts.allowTruncate, chunkSize)
+        if (!dl) return undefined
+        return {
+          filename: dl.filename || fallbackName || opts.expectedFilename || `附件${index + 1}`,
+          contentType: dl.contentType || fallbackType || 'application/octet-stream',
+          charset: dl.charset || fallbackCharset,
+          content: dl.buffer,
+          truncated: dl.truncated
+        }
+      }
+
+      if (preferredPart) {
+        if (!opts.allowTruncate && disk?.size && disk.size > opts.maxBytes * 1.15) {
+          throw new Error(`附件内容超过限制（最大 ${formatLimitMb(opts.maxBytes)}）`)
+        }
+        const hit = await tryPart(preferredPart, disk?.filename, disk?.contentType)
+        if (hit) return hit
+      }
+
+      const msg = await client.fetchOne(String(uid), { uid: true, size: true, bodyStructure: true }, { uid: true })
+      if (!msg) throw new Error('这封邮件已经不存在了')
+      const inspected = inspectBodyStructure(msg.bodyStructure)
+      const partMeta = matchInspectedAttachment(inspected, index, validPart, opts.expectedFilename)
+      if (partMeta?.part && partMeta.part !== preferredPart) {
+        if (!opts.allowTruncate && partMeta.size > opts.maxBytes * 1.15) {
+          throw new Error(`附件内容超过限制（最大 ${formatLimitMb(opts.maxBytes)}）`)
+        }
+        const hit = await tryPart(partMeta.part, partMeta.filename, partMeta.contentType, partMeta.charset)
+        if (hit) return hit
+      }
+
+      if ((msg.size || 0) > HARD_FULL_FETCH_LIMIT) {
+        throw new Error('附件内容超过限制（邮件超过 20 MB 且无法按分片提取）')
+      }
+      const full = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true })
+      if (!full || !full.source) throw new Error('这封邮件已经不存在了')
+      const parsed = await simpleParser(full.source, { maxHtmlLengthToParse: SIMPLE_PARSER_MAX_HTML })
+      remember(cacheKey(account.id, folder, uid), extractVisibleAttachments(parsed), validity)
+      const att = pickFromParsedFallback(parsed, index, opts.expectedFilename)
+      if (!att) throw new Error('找不到这个附件')
+      if (att.content.length > opts.maxBytes) {
+        if (opts.allowTruncate) {
+          return {
+            filename: att.filename || `附件${index + 1}`,
+            contentType: att.contentType || 'application/octet-stream',
+            content: att.content.subarray(0, opts.maxBytes),
+            truncated: true
+          }
+        }
+        throw new Error(`附件内容超过限制（最大 ${formatLimitMb(opts.maxBytes)}）`)
+      }
+      return {
+        filename: att.filename || `附件${index + 1}`,
+        contentType: att.contentType || 'application/octet-stream',
+        content: att.content,
+        truncated: false
+      }
+    },
+    opts.lane ?? 'bg'
+  )
+}
+
+/** 流式导出邮件原文到 .eml 文件，不改变已读状态，避免超大邮件整信进内存 */
+export async function saveRawMessageToFile(account: Account, folder: string, uid: number, destPath: string): Promise<void> {
+  await withMailbox(
+    account,
+    folder,
+    async (client) => {
+      if (handleFolderUidValidity(account.id, folder, mailboxValidity(client))) {
+        throw new Error('该文件夹的邮件索引已更新，请刷新列表后重试')
+      }
+      const dl = await client.download(String(uid), undefined, {
+        uid: true,
+        chunkSize: DOWNLOAD_CHUNK_SIZE,
+        maxBytes: MAX_ATTACHMENT_DOWNLOAD_BYTES + 1
+      })
+      if (!dl || !dl.content) throw new Error('这封邮件已经不存在了（可能已在别处被删除或移动）')
+      await writeStreamAtomic(dl.content, destPath, MAX_ATTACHMENT_DOWNLOAD_BYTES, () => client.close())
+    },
+    'bg'
+  )
 }
 
 // ---------------- 标记、移动、删除（都支持一次处理多封） ----------------

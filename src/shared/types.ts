@@ -394,6 +394,8 @@ export interface MessagePage {
 
 export interface AttachmentInfo {
   index: number
+  /** IMAP BODYSTRUCTURE 的段编号（如 "2"、"1.2"），用于按需流式下载单个附件而不再整信重下 */
+  part?: string
   filename: string
   contentType: string
   size: number
@@ -463,7 +465,7 @@ export interface MessageDetail {
 }
 
 /** 邮件详情的缓存格式版本 */
-export const DETAIL_VERSION = 4
+export const DETAIL_VERSION = 5
 
 export interface ComposeAttachment {
   /** 本地文件路径 */
@@ -471,7 +473,7 @@ export interface ComposeAttachment {
   filename: string
   size: number
   /** 转发时引用原邮件的附件 */
-  fromMessage?: { accountId: string; folder: string; uid: number; index: number }
+  fromMessage?: { accountId: string; folder: string; uid: number; index: number; part?: string }
 }
 
 export interface OutgoingMessage {

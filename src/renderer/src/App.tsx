@@ -1832,7 +1832,7 @@ export default function App() {
       attachments: d.attachments.map((a) => ({
         filename: a.filename,
         size: a.size,
-        fromMessage: { accountId: d.accountId, folder: d.folder, uid: d.uid, index: a.index }
+        fromMessage: { accountId: d.accountId, folder: d.folder, uid: d.uid, index: a.index, part: a.part }
       }))
     })
   }
@@ -1954,8 +1954,9 @@ export default function App() {
 
   const openAttachment = (index: number, save: boolean): void => {
     if (!detail) return
+    const att = detail.attachments.find((a) => a.index === index)
     const fn = save ? api.saveAttachment : api.openAttachment
-    fn(detail.accountId, detail.folder, detail.uid, index)
+    fn(detail.accountId, detail.folder, detail.uid, index, att?.part, att?.filename)
       .then((done) => save && done && notify('附件已保存'))
       .catch((err) => notify((err as Error).message, 'error'))
   }
@@ -1997,7 +1998,7 @@ export default function App() {
     // PDF 是另开窗口看的，这里不用铺出预览层
     if (!pdf) setViewer({ index, name: att.filename, loading: true })
     api
-      .previewAttachment(detail.accountId, detail.folder, detail.uid, index)
+      .previewAttachment(detail.accountId, detail.folder, detail.uid, index, att.part, att.filename)
       .then((r) => {
         if (req !== viewerReq.current || r.kind === 'window') return
         setViewer((v) =>
@@ -2133,7 +2134,7 @@ export default function App() {
         attachments: d.attachments.map((a) => ({
           filename: a.filename,
           size: a.size,
-          fromMessage: { accountId: d.accountId, folder: d.folder, uid: d.uid, index: a.index }
+          fromMessage: { accountId: d.accountId, folder: d.folder, uid: d.uid, index: a.index, part: a.part }
         }))
       }
     }
