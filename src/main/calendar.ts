@@ -56,26 +56,48 @@ function readProps(ics: string): Prop[] {
 const unescapeText = (v: string): string => v.replace(/\\([nN,;\\])/g, (_, c: string) => (c === 'n' || c === 'N' ? '\n' : c))
 const escapeText = (v: string): string => v.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n')
 
-// Outlook 等用 Windows 的时区名，换成通用名字
+// Outlook 等用 Windows 的时区名，换成通用 IANA 名字
 const WIN_TZ: Record<string, string> = {
   'china standard time': 'Asia/Shanghai',
   'taipei standard time': 'Asia/Taipei',
   'tokyo standard time': 'Asia/Tokyo',
   'korea standard time': 'Asia/Seoul',
   'singapore standard time': 'Asia/Singapore',
+  'se asia standard time': 'Asia/Bangkok',
   'india standard time': 'Asia/Kolkata',
+  'sri lanka standard time': 'Asia/Colombo',
+  'myanmar standard time': 'Asia/Yangon',
+  'west asia standard time': 'Asia/Tashkent',
+  'arabian standard time': 'Asia/Dubai',
+  'arab standard time': 'Asia/Riyadh',
+  'arabic standard time': 'Asia/Baghdad',
+  'israel standard time': 'Asia/Jerusalem',
+  'turkey standard time': 'Europe/Istanbul',
   'utc': 'UTC',
   'gmt standard time': 'Europe/London',
+  'greenwich standard time': 'Atlantic/Reykjavik',
   'w. europe standard time': 'Europe/Berlin',
   'romance standard time': 'Europe/Paris',
   'central europe standard time': 'Europe/Budapest',
+  'central european standard time': 'Europe/Warsaw',
   'e. europe standard time': 'Europe/Bucharest',
+  'fle standard time': 'Europe/Kiev',
+  'gtb standard time': 'Europe/Bucharest',
   'russian standard time': 'Europe/Moscow',
+  'north asia standard time': 'Asia/Krasnoyarsk',
+  'south africa standard time': 'Africa/Johannesburg',
   'pacific standard time': 'America/Los_Angeles',
   'mountain standard time': 'America/Denver',
   'central standard time': 'America/Chicago',
+  'central standard time (mexico)': 'America/Mexico_City',
   'eastern standard time': 'America/New_York',
-  'aus eastern standard time': 'Australia/Sydney'
+  'atlantic standard time': 'America/Halifax',
+  'e. south america standard time': 'America/Sao_Paulo',
+  'pacific sa standard time': 'America/Santiago',
+  'aus central standard time': 'Australia/Darwin',
+  'aus eastern standard time': 'Australia/Sydney',
+  'w. australia standard time': 'Australia/Perth',
+  'new zealand standard time': 'Pacific/Auckland'
 }
 
 /** 某个时刻在某个时区比 UTC 快多少毫秒 */
@@ -96,13 +118,17 @@ function offsetAt(utc: number, tz: string): number {
   return asUtc - Math.floor(utc / 1000) * 1000
 }
 
-/** 解析 DTSTART/DTEND：返回毫秒；全天的活动按本机时区的 0 点算 */
+/** 解析 DTSTART/DTEND：返回毫秒；全天的活动按本机时区的 0 点算，校验日期范围避免非法数字静默进位 */
 function parseTime(p: Prop): { ms: number; allDay: boolean } | undefined {
   const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$/.exec(p.value.trim())
   if (!m) return undefined
   const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])]
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return undefined
+  const checkDate = new Date(Date.UTC(y, mo - 1, d))
+  if (checkDate.getUTCFullYear() !== y || checkDate.getUTCMonth() !== mo - 1 || checkDate.getUTCDate() !== d) return undefined
   if (m[4] === undefined || p.params.VALUE === 'DATE') return { ms: new Date(y, mo - 1, d).getTime(), allDay: true }
   const [h, mi, s] = [Number(m[4]), Number(m[5]), Number(m[6] || 0)]
+  if (h > 23 || mi > 59 || s > 60) return undefined
   if (m[7]) return { ms: Date.UTC(y, mo - 1, d, h, mi, s), allDay: false }
   const wall = Date.UTC(y, mo - 1, d, h, mi, s)
   const tzName = (p.params.TZID || '').trim()
@@ -147,29 +173,56 @@ export interface ParsedInvite {
   attendeeAddresses: string[]
 }
 
-/** 读邮件里的日历内容；读不出来（不是邀请、没有开始时间）就返回 undefined */
+/** 读邮件里的日历内容；隔离 VALARM 等嵌套子组件，兼容大文件切片与省略 DTSTART 的取消通知 */
 export function parseInvite(ics: string): ParsedInvite | undefined {
-  if (!ics || ics.length > 400_000 || !/BEGIN:VCALENDAR/i.test(ics)) return undefined
-  const props = readProps(ics)
+  if (!ics || ics.length > 4 * 1024 * 1024 || !/BEGIN:VCALENDAR/i.test(ics)) return undefined
+  // 超长企业日程仅提取前导 METHOD 与首个 VEVENT 切片解析，避免整份解析卡顿或直接丢弃邀请
+  let source = ics
+  if (source.length > 400_000) {
+    const methodMatch = /^METHOD:[^\r\n]+/im.exec(source)
+    const startIdx = source.search(/^BEGIN:VEVENT[ \t]*$/im)
+    if (startIdx < 0) return undefined
+    const endMatch = /^END:VEVENT[ \t]*$/im.exec(source.slice(startIdx))
+    const endIdx = endMatch ? startIdx + endMatch.index + endMatch[0].length : Math.min(source.length, startIdx + 200_000)
+    source = `BEGIN:VCALENDAR\r\n${methodMatch ? methodMatch[0] + '\r\n' : ''}${source.slice(startIdx, endIdx)}\r\nEND:VCALENDAR`
+  }
+  const props = readProps(source)
   const method = (props.find((p) => p.name === 'METHOD')?.value || 'PUBLISH').trim().toUpperCase()
   const begin = props.findIndex((p) => p.name === 'BEGIN' && p.value.toUpperCase() === 'VEVENT')
   if (begin < 0) return undefined
-  // 只看第一个活动（整个重复系列的例外场次不在这里展示）
-  let end = props.findIndex((p, i) => i > begin && p.name === 'END' && p.value.toUpperCase() === 'VEVENT')
-  if (end < 0) end = props.length
-  const ev = props.slice(begin + 1, end)
+  // 维护嵌套深度：仅收集 VEVENT 顶层（depth === 0）属性，隔离 BEGIN:VALARM ... END:VALARM 等子组件避免污染描述与参会人
+  const ev: Prop[] = []
+  let depth = 0
+  for (let i = begin + 1; i < props.length; i++) {
+    const p = props[i]
+    if (p.name === 'BEGIN') {
+      depth++
+      continue
+    }
+    if (p.name === 'END') {
+      if (depth === 0 && p.value.toUpperCase() === 'VEVENT') break
+      if (depth > 0) depth--
+      continue
+    }
+    if (depth === 0) ev.push(p)
+  }
   const get = (name: string): Prop | undefined => ev.find((p) => p.name === name)
 
   const startProp = get('DTSTART')
   const start = startProp && parseTime(startProp)
-  if (!startProp || !start) return undefined
+  // RFC 5546 允许 METHOD:CANCEL 省略 DTSTART；非 CANCEL 邀请仍需有效开始时间
+  if ((!startProp || !start) && method !== 'CANCEL') return undefined
   const endProp = get('DTEND')
   let endMs = endProp ? parseTime(endProp)?.ms : undefined
-  if (endMs === undefined) {
-    const dur = /^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?$/.exec(get('DURATION')?.value || '')
-    if (dur) endMs = start.ms + (((Number(dur[1] || 0) * 7 + Number(dur[2] || 0)) * 24 + Number(dur[3] || 0)) * 60 + Number(dur[4] || 0)) * 60000
+  if (endMs === undefined && start) {
+    const rawDur = (get('DURATION')?.value || '').trim()
+    const dur = /^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(rawDur)
+    if (dur && (dur[1] || dur[2] || dur[3] || dur[4] || dur[5])) {
+      const secs = (((Number(dur[1] || 0) * 7 + Number(dur[2] || 0)) * 24 + Number(dur[3] || 0)) * 60 + Number(dur[4] || 0)) * 60 + Number(dur[5] || 0)
+      endMs = start.ms + secs * 1000
+    }
   }
-  if (endMs !== undefined && endMs < start.ms) endMs = undefined
+  if (endMs !== undefined && start && endMs < start.ms) endMs = undefined
 
   const orgProp = get('ORGANIZER')
   const organizer = orgProp && mailOf(orgProp.value) ? { name: unescapeText(orgProp.params.CN || ''), address: mailOf(orgProp.value) } : undefined
@@ -191,9 +244,9 @@ export function parseInvite(ics: string): ParsedInvite | undefined {
     uid: (get('UID')?.value || '').trim().slice(0, 300),
     sequence: Number(get('SEQUENCE')?.value) || 0,
     summary: unescapeText(get('SUMMARY')?.value || '').slice(0, 300) || '（没有标题的活动）',
-    start: start.ms,
+    start: start ? start.ms : 0,
     end: endMs,
-    allDay: start.allDay,
+    allDay: start ? start.allDay : false,
     location: unescapeText(get('LOCATION')?.value || '').slice(0, 300) || undefined,
     description: description ? description.slice(0, 600) : undefined,
     organizer,
@@ -205,7 +258,7 @@ export function parseInvite(ics: string): ParsedInvite | undefined {
   return {
     invite,
     lines: {
-      dtstart: startProp.line,
+      dtstart: startProp?.line || '',
       dtend: endProp?.line,
       organizer: orgProp?.line,
       recurrenceId: get('RECURRENCE-ID')?.line,
@@ -250,7 +303,8 @@ export function buildReply(parsed: ParsedInvite, me: { name: string; address: st
   const { invite, lines } = parsed
   const st = STATUS_TEXT[answer]
   const now = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
-  const cn = me.name ? `;CN=${JSON.stringify(me.name.replace(/"/g, ''))}` : ''
+  const cleanCn = me.name ? me.name.replace(/[\x00-\x1f\x7f"\\]/g, '').trim() : ''
+  const cn = cleanCn ? `;CN="${cleanCn}"` : ''
   const body = [
     'BEGIN:VCALENDAR',
     'PRODID:-//Bluebird//Mail//CN',

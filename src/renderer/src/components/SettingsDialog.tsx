@@ -256,7 +256,7 @@ export function SettingsDialog(props: Props) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (isImeComposing(e)) return
-      if (e.key !== 'Escape' || !guard.current.dirty) return
+      if (e.key !== 'Escape' || !guard.current.dirty || guard.current.saving) return
       // 上面还盖着确认框、菜单时，Esc 是给它们的
       if (document.querySelector('.dialog.confirm, .menu')) return
       const t = e.target as HTMLElement | null
@@ -1180,7 +1180,7 @@ function AiConnect({ ai, setAi, notify, confirm }: { ai: Settings['ai']; setAi: 
     const t = setTimeout(fetchModels, 500)
     return () => clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [info?.hasKey, info?.tail, host, ai.style])
+  }, [info?.hasKey, info?.tail, host, ai.baseUrl, ai.style])
 
   const save = async (key: string): Promise<void> => {
     setBusy(true)
@@ -1693,6 +1693,17 @@ function AccountCard({ account, accounts, onAccountUpdated, onAccountRemoved, no
   const [showServers, setShowServers] = useState(false)
   const [busy, setBusy] = useState(false)
   const [confirmRemove, setConfirmRemove] = useState(false)
+
+  useEffect(() => {
+    setName(account.name)
+    setTag(account.tag || '')
+    setSignature(account.signature || '')
+    setColor(account.color)
+    setUseProxy(account.useProxy)
+    setAppendSent(account.appendSent)
+    setImap(account.imap)
+    setSmtp(account.smtp)
+  }, [account])
 
   const serverChanged = !sameServer(imap, account.imap) || !sameServer(smtp, account.smtp)
   const changed =

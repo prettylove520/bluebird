@@ -110,10 +110,12 @@ export const LEGACY_MODELS = [
 /** 模型名是不是「预设自带的」（不是用户自己特意选的）：这样的名字在服务商没有时可以放心自动换掉 */
 export const isPresetModel = (name: string): boolean => !name || LEGACY_MODELS.includes(name) || AI_PRESETS.some((p) => p.models.includes(name))
 
-/** 接口地址里的主机名（带端口）：密钥按它分开保存，填给 A 服务商的密钥不会被发到 B */
+/** 接口地址里的主机名（带端口）：密钥按它分开保存；本机明文 http:// 与 https:// 分开隔离，防止协议降级复用旧密钥 */
 export function aiHost(baseUrl: string): string {
   try {
-    return new URL(baseUrl).host.toLowerCase()
+    const u = new URL(baseUrl)
+    const host = u.host.toLowerCase()
+    return u.protocol === 'http:' ? `http://${host}` : host
   } catch {
     return ''
   }

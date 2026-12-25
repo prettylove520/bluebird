@@ -3,6 +3,7 @@
 // 只往服务器上传，不把服务器上的草稿拉回来（在手机上写的草稿，在「草稿」文件夹里照样能看到）。
 
 import { app } from 'electron'
+import { rmSync } from 'fs'
 import { join } from 'path'
 import type { LocalDraft } from '../shared/types'
 import { readJsonSafe, writeJsonSafe } from './jsonfile'
@@ -33,6 +34,7 @@ const save = (): void => {
 let timer: NodeJS.Timeout | undefined
 let running = false
 let again = false
+let resetGen = 0
 /** 失败的草稿：过一会儿再试，免得网络不好时一直重试 */
 const failedAt = new Map<string, number>()
 /**
@@ -46,6 +48,29 @@ const REFUSED = /no need to APPEND|APPEND (?:is )?(?:not allowed|denied|forbidde
 
 export function syncEnabled(): boolean {
   return getSettings().compose.syncDrafts !== false
+}
+
+/** 备份恢复等场景重置内存与磁盘缓存，避免把旧账号的草稿镜像或跳过列表带入新配置 */
+export function resetDraftSyncCache(): void {
+  resetGen++
+  if (timer) {
+    clearTimeout(timer)
+    timer = undefined
+  }
+  mirrors = null
+  skip = null
+  failedAt.clear()
+  again = false
+  try {
+    rmSync(file(), { force: true })
+  } catch {
+    // 忽略删除失败
+  }
+  try {
+    rmSync(skipFile(), { force: true })
+  } catch {
+    // 忽略删除失败
+  }
 }
 
 /** 草稿有变化时调用：等写信的人停下来几秒再传，免得每敲几个字就传一次 */
@@ -75,28 +100,51 @@ async function run(): Promise<void> {
 }
 
 function hasContent(d: LocalDraft): boolean {
-  const text = d.html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim()
-  return !!(d.to.trim() || d.cc.trim() || d.bcc.trim() || d.subject.trim() || text || d.attachments.length)
+  const text = String(d.html || '').replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim()
+  return !!(
+    String(d.to || '').trim() ||
+    String(d.cc || '').trim() ||
+    String(d.bcc || '').trim() ||
+    String(d.subject || '').trim() ||
+    text ||
+    (Array.isArray(d.attachments) && d.attachments.length > 0)
+  )
 }
 
 async function syncOnce(): Promise<void> {
+  const gen = resetGen
   const m = load()
   const on = syncEnabled()
   // 正在撤销倒计时里的信：还没真正发出，草稿先不动，等发出去再一起删
   const queued = new Set(getData().scheduled.filter((x) => x.undo && x.draftId).map((x) => x.draftId))
   const drafts = on ? getData().drafts.filter((d) => hasContent(d) && !queued.has(d.id)) : []
   const want = new Map(drafts.map((d) => [d.id, d]))
+  let dirty = false
+
+  // 清理已经不存在草稿的失败重试记录（还原 del: 前缀，避免误清删除失败退避记录）
+  for (const key of [...failedAt.keys()]) {
+    const rawId = key.startsWith('del:') ? key.slice(4) : key
+    if (!want.has(rawId) && !(rawId in m)) failedAt.delete(key)
+  }
 
   // 1. 本机已经没有的（发出去了、删掉了、关掉了同步）：删掉服务器上的那份
   for (const [id, mirror] of Object.entries(m)) {
     if (want.has(id) || queued.has(id)) continue
+    const last = failedAt.get(`del:${id}`)
+    if (last && Date.now() - last < 60000) {
+      scheduleDraftSync(60000)
+      continue
+    }
     const account = getAccount(mirror.accountId)
     try {
       if (account && mirror.uid) await dropDraft(account, mirror.folder, mirror.uid)
       delete m[id]
-      save()
+      failedAt.delete(`del:${id}`)
+      dirty = true
     } catch (err) {
-      console.warn(`[草稿同步] 删除服务器上的旧草稿失败：${(err as Error).message}`)
+      failedAt.set(`del:${id}`, Date.now())
+      console.warn(`[草稿同步] 删除服务器上的旧草稿失败，过一会儿重试：${(err as Error).message}`)
+      scheduleDraftSync(60000)
     }
   }
 
@@ -135,10 +183,31 @@ async function syncOnce(): Promise<void> {
       const uid = await putDraft(account, folder, raw, messageId, sameBox ? mirror.uid : undefined)
       if (mirror && !sameBox && mirror.uid) {
         const old = getAccount(mirror.accountId)
-        if (old) await dropDraft(old, mirror.folder, mirror.uid).catch(() => undefined)
+        if (old) {
+          await dropDraft(old, mirror.folder, mirror.uid).catch((e) =>
+            console.warn(`[草稿同步] 切换发件账号后清理旧箱草稿失败：${(e as Error).message}`)
+          )
+        }
       }
-      m[d.id] = { accountId: d.accountId, folder, uid, savedAt: d.savedAt }
-      save()
+      // 备份恢复重置期间中止写回旧镜像
+      if (gen !== resetGen) return
+      // 上传期间若草稿已被删除或进入发信队列，避免写回过期镜像并尽量删掉刚上传的孤儿草稿
+      const latestData = getData()
+      const stillQueued = latestData.scheduled.some((x) => x.undo && x.draftId === d.id)
+      const latestDraft = latestData.drafts.find((x) => x.id === d.id)
+      if (!latestDraft || stillQueued) {
+        if (uid) {
+          await dropDraft(account, folder, uid).catch((e) =>
+            console.warn(`[草稿同步] 清理已发送/已删除的孤儿草稿失败：${(e as Error).message}`)
+          )
+        }
+        delete m[d.id]
+      } else {
+        // 若上传期间用户又改了草稿，仍记下新 uid 但保持 savedAt = d.savedAt 并触发下一轮续传
+        m[d.id] = { accountId: d.accountId, folder, uid, savedAt: d.savedAt }
+        if (latestDraft.savedAt !== d.savedAt || latestDraft.accountId !== d.accountId) again = true
+      }
+      dirty = true
       failedAt.delete(d.id)
     } catch (err) {
       const text = (err as Error).message
@@ -157,4 +226,5 @@ async function syncOnce(): Promise<void> {
       scheduleDraftSync(60000)
     }
   }
+  if (dirty && gen === resetGen) save()
 }

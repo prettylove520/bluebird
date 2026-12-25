@@ -307,7 +307,7 @@ function linkifyFragment(root: DocumentFragment): void {
     hits.push(t)
   }
   if (!hits.length) return
-  const re = /https?:\/\/[^\s<>"'\u3000-\u303f\uff00-\uffef]+/g
+  const re = /https?:\/\/[^\s<>"'\u3000-\u303f\uff00-\uffef]+/gi
   for (const t of hits) {
     const frag = document.createDocumentFragment()
     let last = 0
@@ -376,8 +376,13 @@ function sanitizeEmailHtml(html: string, allowRemote: boolean): string {
   return box.innerHTML
 }
 
-/** 生成放进沙箱 iframe 的完整页面；默认不加载远程图片，防止追踪 */
-export function buildEmailDocument(detail: MessageDetail, allowRemote: boolean, dark = false): string {
+/** 仅执行邮件 HTML 净化与纯文本转 HTML（供 Reader 按 [detail, allowRemote] 缓存，切换深色不重跑 DOMPurify） */
+export function sanitizeEmailBody(detail: MessageDetail, allowRemote: boolean): string {
+  return detail.html ? sanitizeEmailHtml(detail.html, allowRemote) : textToHtml(detail.text)
+}
+
+/** 将已净化的邮件正文包裹为完整的沙箱 iframe 文档 */
+export function wrapEmailDocument(body: string, allowRemote: boolean, dark = false): string {
   const remote = allowRemote ? ' https: http:' : ''
   const csp = [
     "default-src 'none'",
@@ -388,12 +393,16 @@ export function buildEmailDocument(detail: MessageDetail, allowRemote: boolean, 
     `font-src data:${remote}`,
     'media-src data:'
   ].join('; ')
-  const body = detail.html ? sanitizeEmailHtml(detail.html, allowRemote) : textToHtml(detail.text)
   return (
     '<!doctype html><html><head><meta charset="utf-8">' +
     `<meta http-equiv="Content-Security-Policy" content="${csp}">` +
     `<style>${EMAIL_BASE_CSS}${dark ? EMAIL_DARK_CSS : ''}</style></head><body>${body}</body></html>`
   )
+}
+
+/** 生成放进沙箱 iframe 的完整页面；默认不加载远程图片，防止追踪 */
+export function buildEmailDocument(detail: MessageDetail, allowRemote: boolean, dark = false): string {
+  return wrapEmailDocument(sanitizeEmailBody(detail, allowRemote), allowRemote, dark)
 }
 
 /** 打印 / 存 PDF 用的版面：顶上带主题、发件人、时间，正文始终用浅色 */

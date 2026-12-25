@@ -6,7 +6,7 @@ import SMTPConnection from 'nodemailer/lib/smtp-connection'
 import type Mail from 'nodemailer/lib/mailer'
 import type SMTPTransport from 'nodemailer/lib/smtp-transport'
 import * as socks from 'socks'
-import { existsSync } from 'fs'
+import { existsSync, statSync } from 'fs'
 import { hostname } from 'os'
 import type { Account, OutgoingMessage } from '../../shared/types'
 import { getAccessToken, invalidateAccessToken } from '../oauth'
@@ -286,7 +286,9 @@ export async function buildRaw(
   const attachments: Mail.Attachment[] = []
   const MAX_FORWARD_SINGLE = 35 * 1024 * 1024
   const MAX_FORWARD_TOTAL = 50 * 1024 * 1024
+  const MAX_LOCAL_TOTAL = 100 * 1024 * 1024
   let forwardedBytes = 0
+  let totalBytes = 0
 
   for (const a of msg.attachments) {
     if (a.path) {
@@ -299,6 +301,18 @@ export async function buildRaw(
         if (draft) continue
         throw new Error(`附件「${a.filename}」不能发送：未通过文件选择/拖放授权，或位于受保护的数据目录内`)
       }
+      let fileSize = 0
+      try {
+        fileSize = statSync(a.path).size
+      } catch {
+        if (draft) continue
+        throw new Error(`附件「${a.filename}」无法读取，请重新添加后再发送`)
+      }
+      if (totalBytes + fileSize > MAX_LOCAL_TOTAL) {
+        if (draft) continue
+        throw new Error('附件总大小超过 100 MB 上限，无法直接通过邮件发送，请改用网盘链接')
+      }
+      totalBytes += fileSize
       attachments.push({ filename: a.filename, path: a.path })
     } else if (a.fromMessage) {
       // 转发的附件来自原邮件所在的账号，不一定是现在发信的账号
@@ -307,10 +321,10 @@ export async function buildRaw(
         if (draft) continue
         throw new Error('原邮件所在的账号已被删除，无法转发附件')
       }
-      const budget = Math.min(MAX_FORWARD_SINGLE, MAX_FORWARD_TOTAL - forwardedBytes)
+      const budget = Math.min(MAX_FORWARD_SINGLE, MAX_FORWARD_TOTAL - forwardedBytes, MAX_LOCAL_TOTAL - totalBytes)
       if (budget <= 0) {
         if (draft) continue
-        throw new Error('转发的附件总大小超过 50 MB 上限，请先保存到本地再分批发送')
+        throw new Error('转发的附件总大小超过上限，请先保存到本地再分批发送')
       }
       let att: Awaited<ReturnType<typeof getAttachmentBuffer>>
       try {
@@ -326,6 +340,7 @@ export async function buildRaw(
         throw Object.assign(new Error(`没能取到要转发的附件：${text}`), { retryable: /连接服务器失败|找不到服务器/.test(text) })
       }
       forwardedBytes += att.content.length
+      totalBytes += att.content.length
       attachments.push({ filename: att.filename || a.filename, content: att.content, contentType: att.contentType })
     }
   }

@@ -30,23 +30,38 @@ function load(): Record<string, Entry> {
   return book
 }
 
+function persistContactsNow(): void {
+  try {
+    // 攒得太多时仅淘汰低分活跃联系人，单独保留 removed 墓碑（最多 2000 条）防止已删联系人复活
+    const b = load()
+    const entries = Object.entries(b)
+    const active = entries.filter(([, e]) => !e.removed)
+    const removed = entries.filter(([, e]) => e.removed)
+    if (active.length > 5000 || removed.length > 2000) {
+      const keepActive = active.sort((x, y) => y[1].score - x[1].score || y[1].last - x[1].last).slice(0, 4000)
+      const keepRemoved = removed.sort((x, y) => y[1].last - x[1].last).slice(0, 2000)
+      book = Object.fromEntries([...keepActive, ...keepRemoved])
+    }
+    writeJsonSafe(file(), book)
+  } catch (err) {
+    console.warn('保存联系人失败', (err as Error).message)
+  }
+}
+
 function saveSoon(): void {
   if (timer) return
   timer = setTimeout(() => {
     timer = null
-    try {
-      // 攒得太多时只留分数高的那些
-      const b = load()
-      const keys = Object.keys(b)
-      if (keys.length > 5000) {
-        const keep = keys.sort((x, y) => b[y].score - b[x].score || b[y].last - b[x].last).slice(0, 4000)
-        book = Object.fromEntries(keep.map((k) => [k, b[k]]))
-      }
-      writeJsonSafe(file(), book)
-    } catch (err) {
-      console.warn('保存联系人失败', (err as Error).message)
-    }
+    persistContactsNow()
   }, 5000)
+}
+
+/** 退出程序前补刷尚未落盘的联系人变更 */
+export function flushContacts(): void {
+  if (!timer) return
+  clearTimeout(timer)
+  timer = null
+  persistContactsNow()
 }
 
 const VALID = /^[^@\s<>"',;]+@[^@\s<>"',;]+\.[^@\s<>"',;]+$/
@@ -67,10 +82,24 @@ export function noteContacts(list: { name?: string; address?: string }[], kind: 
     if (id) {
       const ids = e.ids ?? []
       if (ids.includes(id)) continue
-      // 只需要知道「是不是不止一封」，记满 3 个就不再往里加，分数也不再涨
+      // 只需要知道「是不是不止一封」，记满 3 个 id 后不再增加 ids，但仍更新最近往来时间与发信显示名
       if (ids.length >= 3) {
+        const ts = when && when > 0 ? when : Date.now()
+        const name = (a.name || '').trim().replace(/^['"]|['"]$/g, '')
+        let updated = false
+        if (ts > e.last) {
+          e.last = ts
+          updated = true
+        }
         if (kind === 'sent' && !e.sent) {
           e.sent = true
+          updated = true
+        }
+        if (name && name.toLowerCase() !== address && (!e.name || kind === 'sent') && name !== e.name) {
+          e.name = name
+          updated = true
+        }
+        if (updated) {
           b[address] = e
           changed = true
         }
@@ -96,7 +125,13 @@ function keysOf(name: string): PinyinKeys | null {
   let k = pyCache.get(name)
   if (k === undefined) {
     k = pinyinKeys(name)
-    if (pyCache.size > 8000) pyCache.clear()
+    if (pyCache.size > 8000) {
+      let n = 0
+      for (const old of pyCache.keys()) {
+        pyCache.delete(old)
+        if (++n >= 2000) break
+      }
+    }
     pyCache.set(name, k)
   }
   return k
@@ -138,8 +173,8 @@ export function searchContacts(query: string, limit = 8): Contact[] {
 
 /** 这个发件人是不是「认识的」：给他发过信，或者收到过他不止一封信 */
 export function isKnownSender(address: string): boolean {
-  const e = load()[String(address || '').toLowerCase()]
-  return !!e && (!!e.sent || (e.ids?.length ?? 0) >= 2)
+  const e = load()[String(address || '').trim().toLowerCase()]
+  return !!e && !e.removed && (!!e.sent || (e.ids?.length ?? 0) >= 2)
 }
 
 /** 设置里的联系人列表：发过信的排前面，其次按最近往来 */
@@ -150,11 +185,11 @@ export function listContacts(): (Contact & { sent: boolean; last: number })[] {
     .sort((x, y) => Number(y.sent) - Number(x.sent) || y.last - x.last)
 }
 
-/** 删掉一个联系人（记一笔「删过」，免得下次扫描又收集回来） */
+/** 删掉一个联系人（记一笔「删过」及时间戳，免得下次扫描又收集回来） */
 export function removeContact(address: string): void {
   const b = load()
-  const key = String(address || '').toLowerCase()
+  const key = String(address || '').trim().toLowerCase()
   if (!b[key]) return
-  b[key] = { name: '', score: 0, last: 0, removed: true }
+  b[key] = { name: '', score: 0, last: Date.now(), removed: true }
   saveSoon()
 }

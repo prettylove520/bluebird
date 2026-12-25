@@ -2,7 +2,7 @@
 // 不含任何密码、授权码、令牌、密钥；日志里看起来像令牌或密钥的长串也一律打码。
 
 import { app } from 'electron'
-import { existsSync, readFileSync, statSync } from 'fs'
+import { closeSync, existsSync, openSync, readSync, statSync } from 'fs'
 import { arch, release, totalmem } from 'os'
 import { join } from 'path'
 import { getAccounts, getSettings } from './store'
@@ -11,30 +11,62 @@ import { getAccounts, getSettings } from './store'
 const LOG_TAIL = 1.5 * 1024 * 1024
 
 function tail(file: string, bytes: number): string {
+  let fd: number | undefined
   try {
     if (!existsSync(file)) return ''
     const size = statSync(file).size
-    const buf = readFileSync(file)
-    const text = buf.subarray(Math.max(0, size - bytes)).toString('utf8')
-    // 从第一个完整的行开始
-    return size > bytes ? text.slice(text.indexOf('\n') + 1) : text
+    if (size <= 0) return ''
+    const start = Math.max(0, size - bytes)
+    const len = size - start
+    const buf = Buffer.alloc(len)
+    fd = openSync(file, 'r')
+    const read = readSync(fd, buf, 0, len, start)
+    let slice = buf.subarray(0, read)
+    // 从中间切片时剥离前 1~3 个残缺的 UTF-8 续字节（10xxxxxx），避免首行乱码
+    if (start > 0) {
+      let skip = 0
+      while (skip < slice.length && skip < 3 && (slice[skip] & 0xc0) === 0x80) skip++
+      if (skip > 0) slice = slice.subarray(skip)
+    }
+    const text = slice.toString('utf8')
+    if (start === 0) return text
+    const nl = text.indexOf('\n')
+    return nl >= 0 ? text.slice(nl + 1) : text
   } catch {
     return ''
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // 忽略关闭异常
+      }
+    }
   }
 }
 
-/** 日志里可能夹带的敏感串：令牌、密钥、授权头、长随机串、网址里的参数 */
+/** 日志里可能夹带的敏感串：令牌、密钥、授权头、长随机串、网址里的参数与内嵌密码 */
 export function redact(text: string): string {
   return text
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [已隐去]')
-    .replace(/\b(access_token|refresh_token|id_token|client_secret|password|passwd|token|api[_-]?key|auth_key|secret)(["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi, '$1$2[已隐去]')
-    .replace(/([?&]code=)[^&\s"'#]+/gi, '$1[已隐去]')
+    .replace(/\b(Bearer|Basic|DeepL-Auth-Key|Token|ApiKey)\s+[A-Za-z0-9._~+/=:-]{8,}/gi, '$1 [已隐去]')
+    .replace(/\b(AUTH\s+(?:PLAIN|XOAUTH2|LOGIN)\s+)[A-Za-z0-9+/=]{8,}/gi, '$1[已隐去]')
+    .replace(/(https?:\/\/[^:/@\s]{1,128}:)[^@\s]{1,256}(@)/gi, '$1[已隐去]$2')
+    .replace(/\b(access_token|refresh_token|id_token|client_secret|password|passwd|token|api[_-]?key|apikey|auth[_-]?key|secret|x-amz-signature|sig)(["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi, '$1$2[已隐去]')
+    .replace(/([?&](?:code|key|apiKey|api_key|auth_key|token|sig|signature)=)[^&\s"'#]+/gi, '$1[已隐去]')
     .replace(/\bGOCSPX-[A-Za-z0-9_-]{12,}/g, '[已隐去]')
+    .replace(/\bAIza[0-9A-Za-z_-]{30,}/g, '[已隐去]')
+    .replace(/\bgh[pousr]_[A-Za-z0-9_]{30,}/g, '[已隐去]')
+    .replace(/\b[0-9a-f]{32}\.[A-Za-z0-9_-]{12,}\b/gi, '[已隐去]')
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[已隐去]')
     .replace(/\bya29\.[A-Za-z0-9._-]+/g, '[已隐去]')
     .replace(/\b1\/\/[A-Za-z0-9._-]{20,}/g, '[已隐去]')
     .replace(/\b(sk|pk|rk)-[A-Za-z0-9_-]{16,}/g, '[已隐去]')
-    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:fx\b/gi, '[已隐去]')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?::fx)?\b/gi, (m, off: number, full: string) => {
+      // :fx 必为 DeepL Free Key；普通 UUID 仅在邻近 key/auth/deepl/secret 上下文时脱敏，避免误伤普通账号/消息 UUID
+      if (m.toLowerCase().endsWith(':fx')) return '[已隐去]'
+      const ctx = full.slice(Math.max(0, off - 32), off).toLowerCase()
+      return /(deepl|auth|key|secret|token|header)/.test(ctx) ? '[已隐去]' : m
+    })
     .replace(/(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{48,}={0,2}(?![A-Za-z0-9+/=_-])/g, '[长串已隐去]')
 }
 

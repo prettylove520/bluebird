@@ -240,7 +240,11 @@ export default function App() {
   // 「所有收件箱」里每个账号各自加载到了哪里
   // 列表没填满屏幕时自动往前补页的次数，换文件夹、换标签时清零
   const autoLoads = useRef(0)
-  const loadingRef = useRef(false)
+  const loadingMoreForRef = useRef<number | null>(null)
+  const listLoadingRef = useRef(false)
+  const silentReqRef = useRef(0)
+  const messagesRef = useRef<MessageSummary[]>([])
+  messagesRef.current = messages
   // 单个文件夹已经翻到的最小序号。不能从列表里现算：置顶的旧邮件也在列表里，会让翻页一下子跳过中间一大段
   const pageSeq = useRef(0)
   // floor：这个账号已经完整取到的最早时间；stalled：上次翻页没连上，暂时不让它卡住别的账号
@@ -323,7 +327,6 @@ export default function App() {
   const threadsOn = settings?.reading.threads !== false && !activeQuery && !virtualView
   const threadIds = useMemo(() => threadKeys(messages), [messages])
   const groups = useMemo(() => groupByThread(inTab, threadsOn ? threadIds : null), [inTab, threadsOn, threadIds])
-  const groupPinned = (g: MessageSummary[]): boolean => g.some((m) => pinnedKeys.has(keyOf(m)))
   const { unreadTop, ordered, stacks } = useMemo(
     () =>
       arrangeGroups(groups, {
@@ -347,6 +350,33 @@ export default function App() {
     for (const g of ordered) for (const m of g) threadMap.set(keyOf(m), g)
     return { visible, flat, threadMap }
   }, [ordered])
+  // 列表里每个会话的概况与置顶标记：必须位于提前 return 之前满足 React Rules of Hooks
+  const threadInfo = useMemo(() => {
+    const myAddresses = new Set(accounts.map((a) => a.email.toLowerCase()))
+    const map = new Map<string, ThreadInfo>()
+    for (const g of ordered) {
+      if (g.length < 2) continue
+      const names: string[] = []
+      for (let i = g.length - 1; i >= 0; i--) {
+        const from = g[i].from[0]
+        const name = from && myAddresses.has(from.address.toLowerCase()) ? '我' : displayName(from)
+        if (!names.includes(name)) names.push(name)
+      }
+      map.set(keyOf(g[0]), {
+        count: g.length,
+        unread: g.some((m) => !m.seen),
+        flagged: g.some((m) => m.flagged),
+        attachments: g.some((m) => m.hasAttachments),
+        answered: g.some((m) => m.answered),
+        names
+      })
+    }
+    return map
+  }, [ordered, accounts])
+  const pinnedRows = useMemo(
+    () => new Set(ordered.filter((g) => g.some((m) => pinnedKeys.has(keyOf(m)))).map((g) => keyOf(g[0]))),
+    [ordered, pinnedKeys]
+  )
   const threadOf = (ref: MsgRef): MessageSummary[] | undefined => threadMap.get(keyOf(ref))
   /** 把一批邮件换成它们所在的会话（去重） */
   const groupsOf = (refs: MsgRef[]): MsgRef[][] => {
@@ -390,13 +420,21 @@ export default function App() {
   // 掉出列表的勾选直接清掉，免得那一行以后又回到列表时勾选突然冒出来
   useEffect(() => {
     if (checked !== checkedRaw) setChecked(checked)
-  })
+  }, [checked, checkedRaw])
 
-  const saveData = (patch: Partial<UserData>): void => {
+  // 按改动字段合并主进程返回值，避免并发 saveData（如存草稿与撤销入队交错）用旧全量快照覆盖其他字段
+  const saveData = (patch: Partial<UserData>): Promise<void> => {
     setData((d) => ({ ...d, ...patch }))
-    api
+    const keys = Object.keys(patch) as (keyof UserData)[]
+    return api
       .updateData(patch)
-      .then(setData)
+      .then((fresh) => {
+        setData((cur) => {
+          const next = { ...cur }
+          for (const k of keys) (next as Record<string, unknown>)[k] = fresh[k]
+          return next
+        })
+      })
       .catch((err) => notify((err as Error).message, 'error'))
   }
 
@@ -612,95 +650,98 @@ export default function App() {
   }
 
   const loadList = async (v: View, q: string, silent = false): Promise<void> => {
+    // 已有非静默首次加载在进行时，跳过后台静默刷新避免并发交错覆写游标与列表
+    if (silent && listLoadingRef.current) return
     if (!silent) {
       autoLoads.current = 0
       pageSeq.current = 0
       // 重新加载就从第一页算起；这次如果没连上，翻页位置也不能还停在上一次翻到的深处
       cursors.current = {}
+      listLoadingRef.current = true
     }
-    // 静默刷新不抢占正在进行的正常加载
     const id = silent ? listReq.current : ++listReq.current
+    const silentId = silent ? ++silentReqRef.current : 0
+    const isStale = (): boolean => id !== listReq.current || (silent && (silentId !== silentReqRef.current || listLoadingRef.current))
     if (!silent) {
       setListLoading(true)
       setListError(null)
     }
-    // 先显示上次缓存的内容，再向服务器要最新的
     let fromCache = false
-    if (!silent && !q && !isVirtual(v.accountId)) {
-      const targets = v.accountId === ALL ? unifiedTargets(v.folder) : [v]
-      const pages = await Promise.all(targets.map((t) => api.cachedList(t.accountId, t.folder).catch(() => null)))
-      if (id !== listReq.current) return
-      const cached = pages.flatMap((p) => p?.messages ?? [])
-      if (cached.length) {
-        fromCache = true
-        setMessages(v.accountId === ALL ? cached.sort(byDateDesc) : cached)
-      } else if (pages.length && pages.every((p) => p)) {
-        // 每个邮箱的缓存都有、而且都是空的：直接显示「这里没有邮件」，后台再去核对
-        fromCache = true
-        setMessages([])
-        setListLoading(false)
-      }
-    }
-    // 在所有邮箱里搜索：每个账号各搜各的，谁先回来先显示谁的
-    if (q && (scopeRef.current === 'all' || isVirtual(v.accountId))) {
-      if (silent) return
-      setHasMore(false)
-      setTotal(0)
-      let got: MessageSummary[] = []
-      let failed = 0
-      let firstError = ''
-      // 先在本机缓存里搜，马上显示；各个邮箱服务器的结果回来再合进去
-      const local = (await Promise.all(accounts.map((a) => api.cacheSearch(a.id, '', q).catch(() => [] as MessageSummary[])))).flat()
-      if (id !== listReq.current) return
-      if (local.length) {
-        got = local.sort(byDateDesc)
-        setMessages(got)
-        setTotal(got.length)
-      }
-      await Promise.all(
-        accounts.map((a) =>
-          api
-            .searchAll(a.id, q)
-            .then((p) => {
-              if (id !== listReq.current) return
-              const have = new Set(got.map(keyOf))
-              got = [...got, ...p.messages.filter((m) => !have.has(keyOf(m)))].sort(byDateDesc)
-              setMessages(got)
-              setTotal(got.length)
-            })
-            .catch((err) => {
-              failed++
-              firstError ||= `${a.email}：${(err as Error).message}`
-            })
-        )
-      )
-      if (id !== listReq.current) return
-      if (failed && failed === accounts.length && got.length) notify(`没能在服务器上搜索，现在显示的是本机里找到的。${firstError}`, 'error')
-      else if (failed && failed === accounts.length) setListError(firstError)
-      else if (failed) notify(`有 ${failed} 个邮箱没能搜索。${firstError}`, 'error')
-      setListLoading(false)
-      return
-    }
-    // 所有收件箱：每个账号的最新一页一到就合进列表（新邮件马上能看到），全部回来后再整体对一遍
-    const onPart =
-      v.accountId === ALL && !q
-        ? (msgs: MessageSummary[], group: string): void => {
-            if (id !== listReq.current) return
-            setMessages((prev) => mergeFresh(msgs, prev, true, [group]))
-            if (!silent && msgs.length) setListLoading(false)
-          }
-        : undefined
-    // 在当前文件夹里搜索：也先显示本机缓存里找到的，服务器的结果回来再合进去
     let localHits: MessageSummary[] = []
-    if (q && !silent) {
-      const targets = v.accountId === ALL ? unifiedTargets(v.folder) : [v]
-      localHits = (await Promise.all(targets.map((t) => api.cacheSearch(t.accountId, t.folder, q).catch(() => [] as MessageSummary[])))).flat().sort(byDateDesc)
-      if (id !== listReq.current) return
-      if (localHits.length) setMessages(localHits)
-    }
     try {
+      // 先显示上次缓存的内容，再向服务器要最新的
+      if (!silent && !q && !isVirtual(v.accountId)) {
+        const targets = v.accountId === ALL ? unifiedTargets(v.folder) : [v]
+        const pages = await Promise.all(targets.map((t) => api.cachedList(t.accountId, t.folder).catch(() => null)))
+        if (isStale()) return
+        const cached = pages.flatMap((p) => p?.messages ?? [])
+        if (cached.length) {
+          fromCache = true
+          setMessages(v.accountId === ALL ? cached.sort(byDateDesc) : cached)
+        } else if (pages.length && pages.every((p) => p)) {
+          // 每个邮箱的缓存都有、而且都是空的：直接显示「这里没有邮件」，后台再去核对
+          fromCache = true
+          setMessages([])
+          setListLoading(false)
+        }
+      }
+      // 在所有邮箱里搜索：每个账号各搜各的，谁先回来先显示谁的
+      if (q && (scopeRef.current === 'all' || isVirtual(v.accountId))) {
+        if (silent) return
+        setHasMore(false)
+        setTotal(0)
+        let got: MessageSummary[] = []
+        let failed = 0
+        let firstError = ''
+        // 先在本机缓存里搜，马上显示；各个邮箱服务器的结果回来再合进去
+        const local = (await Promise.all(accounts.map((a) => api.cacheSearch(a.id, '', q).catch(() => [] as MessageSummary[])))).flat()
+        if (isStale()) return
+        if (local.length) {
+          got = local.sort(byDateDesc)
+          setMessages(got)
+          setTotal(got.length)
+        }
+        await Promise.all(
+          accounts.map((a) =>
+            api
+              .searchAll(a.id, q)
+              .then((p) => {
+                if (isStale()) return
+                const have = new Set(got.map(keyOf))
+                got = [...got, ...p.messages.filter((m) => !have.has(keyOf(m)))].sort(byDateDesc)
+                setMessages(got)
+                setTotal(got.length)
+              })
+              .catch((err) => {
+                failed++
+                firstError ||= `${a.email}：${(err as Error).message}`
+              })
+          )
+        )
+        if (isStale()) return
+        if (failed && failed === accounts.length && got.length) notify(`没能在服务器上搜索，现在显示的是本机里找到的。${firstError}`, 'error')
+        else if (failed && failed === accounts.length) setListError(firstError)
+        else if (failed) notify(`有 ${failed} 个邮箱没能搜索。${firstError}`, 'error')
+        return
+      }
+      // 所有收件箱：每个账号的最新一页一到就合进列表（新邮件马上能看到），全部回来后再整体对一遍
+      const onPart =
+        v.accountId === ALL && !q
+          ? (msgs: MessageSummary[], group: string): void => {
+              if (isStale()) return
+              setMessages((prev) => mergeFresh(msgs, prev, true, [group]))
+              if (!silent && msgs.length) setListLoading(false)
+            }
+          : undefined
+      // 在当前文件夹里搜索：也先显示本机缓存里找到的，服务器的结果回来再合进去
+      if (q && !silent) {
+        const targets = v.accountId === ALL ? unifiedTargets(v.folder) : [v]
+        localHits = (await Promise.all(targets.map((t) => api.cacheSearch(t.accountId, t.folder, q).catch(() => [] as MessageSummary[])))).flat().sort(byDateDesc)
+        if (isStale()) return
+        if (localHits.length) setMessages(localHits)
+      }
       const page = await fetchFirstPage(v, q, silent, onPart)
-      if (id !== listReq.current) return
+      if (isStale()) return
       if (localHits.length) {
         // 服务器没返回、但本机找到的也留着（有的邮箱服务器搜中文不灵）
         const have = new Set(page.messages.map(keyOf))
@@ -736,32 +777,35 @@ export default function App() {
         }
       }
     } catch (err) {
-      if (id === listReq.current && !silent) {
+      if (!isStale() && !silent) {
         // 有缓存可看时不整屏报错，只提示一下现在看到的不是最新的
         if (fromCache) notify(`没能连上服务器，现在显示的是上次的内容。${(err as Error).message}`, 'error')
         else if (localHits.length) notify(`没能在服务器上搜索，现在显示的是本机里找到的。${(err as Error).message}`, 'error')
         else setListError((err as Error).message)
       }
     } finally {
-      if (id === listReq.current && !silent) setListLoading(false)
+      if (id === listReq.current && !silent) {
+        listLoadingRef.current = false
+        setListLoading(false)
+      }
     }
   }
 
   const loadMore = async (auto = false): Promise<void> => {
-    // loadingRef：同一瞬间来两次调用（界面刷新和尺寸变化各触发一次）时，第二次直接不算
-    if (!view || virtualView || activeQuery || loadingMore || loadingRef.current || !hasMore || !messages.length) return
-    loadingRef.current = true
+    const id = listReq.current
+    // 按当前 listReq 版本号锁定同视图并发翻页：切换文件夹后旧请求不会锁死新文件夹翻页
+    if (!view || virtualView || activeQuery || loadingMoreForRef.current === id || !hasMore || !messages.length) return
+    loadingMoreForRef.current = id
     // 自动补页有上限：某个分类确实没几封信时，不能把整个邮箱都翻一遍
     if (auto) {
       if (autoLoads.current >= AUTO_LOAD_LIMIT) {
-        loadingRef.current = false
+        loadingMoreForRef.current = null
         return
       }
       autoLoads.current++
     } else {
       autoLoads.current = 0
     }
-    const id = listReq.current
     setLoadingMore(true)
     try {
       let more: MessageSummary[] = []
@@ -815,15 +859,19 @@ export default function App() {
       })
       setHasMore(stillMore)
     } catch (err) {
-      notify((err as Error).message, 'error')
+      if (id === listReq.current) notify((err as Error).message, 'error')
     } finally {
-      loadingRef.current = false
-      setLoadingMore(false)
+      if (loadingMoreForRef.current === id) {
+        loadingMoreForRef.current = null
+        setLoadingMore(false)
+      }
     }
   }
 
   const selectFolder = (accountId: string, folder: string, open?: MsgRef): void => {
     const v = { accountId, folder }
+    loadingMoreForRef.current = null
+    setLoadingMore(false)
     pendingOpen.current = open ?? null
     setView(v)
     setQuery('')
@@ -896,9 +944,8 @@ export default function App() {
   }
 
   // ---------- 草稿 ----------
-  const saveDraft = (d: LocalDraft): void => {
+  const saveDraft = (d: LocalDraft): Promise<void> =>
     saveData({ drafts: [d, ...dataRef.current.drafts.filter((x) => x.id !== d.id)] })
-  }
   const discardDraft = (id: string): void => {
     if (dataRef.current.drafts.some((x) => x.id === id)) saveData({ drafts: dataRef.current.drafts.filter((x) => x.id !== id) })
   }
@@ -996,8 +1043,9 @@ export default function App() {
     }
     try {
       const d = await api.get(ref.accountId, ref.folder, ref.uid, markSeen)
-      // 正文可能来自缓存，星标以列表里的最新状态为准
-      if (id === detailReq.current) setDetail(summary ? { ...d, flagged: summary.flagged } : d)
+      // 正文可能来自缓存，星标以列表此刻的最新状态为准（避免覆盖加载期间用户的标星操作）
+      const latestSummary = messagesRef.current.find((m) => keyOf(m) === k) ?? summary
+      if (id === detailReq.current) setDetail(latestSummary ? { ...d, flagged: latestSummary.flagged } : d)
       // 这封看到了，顺手把下面三封、上面一封提前取好，接着往下翻就是秒开
       if (id === detailReq.current) {
         const at = visible.findIndex((m) => (threadOf(m) ?? [m]).some((x) => keyOf(x) === k))
@@ -2293,12 +2341,13 @@ export default function App() {
     try {
       const u = new URL(url)
       const p = u.searchParams
+      const base = newCompose()
       setCompose({
-        ...newCompose(),
+        ...base,
         to: decodeURIComponent(u.pathname),
         cc: p.get('cc') || '',
         subject: p.get('subject') || '',
-        bodyHtml: textToQuote(p.get('body') || '') + newCompose().bodyHtml
+        bodyHtml: textToQuote(p.get('body') || '') + base.bodyHtml
       })
     } catch {
       // 链接格式不对就忽略
@@ -2414,15 +2463,24 @@ export default function App() {
   )
   const foreign = useMemo(() => {
     if (!detail) return false
-    // 只有 HTML 没有纯文字部分的邮件（很多通知邮件都是），拿 HTML 去掉标签后的文字来判断
+    // 只有 HTML 没有纯文字部分的邮件：先截取前 32 KB 再剥标签，避免数 MB HTML 阻塞主线程
     const plain = detail.text?.trim()
       ? detail.text
       : (detail.html || '')
+          .slice(0, 32768)
           .replace(/<(style|script|head)[\s\S]*?<\/\1>/gi, ' ')
           .replace(/<[^>]+>/g, ' ')
           .replace(/&nbsp;/g, ' ')
     return looksForeign({ subject: detail.subject, text: plain })
   }, [detail])
+
+  useEffect(
+    () => () => {
+      if (hoverTimer.current) clearTimeout(hoverTimer.current)
+      for (const t of Object.values(changeTimers.current)) clearTimeout(t)
+    },
+    []
+  )
 
   // 关窗口前，还在「可以撤销」那几秒里的删除、归档马上交给服务器去做。程序正在退出时不一定来得及做完——
   // 没做完的话邮件只是还留在原处，下次打开还在，不会丢
@@ -2984,27 +3042,6 @@ export default function App() {
   // 正等着发出的那封信的草稿先不列出来：这时候去改它，改的内容不会跟着发出去
   const queuedDrafts = new Set(data.scheduled.filter((x) => x.undo && x.draftId).map((x) => x.draftId))
   const draftList = queuedDrafts.size ? data.drafts.filter((x) => !queuedDrafts.has(x.id)) : data.drafts
-  // 列表里每个会话的概况：几封、有没有未读、都是谁发的
-  const myAddresses = new Set(accounts.map((a) => a.email.toLowerCase()))
-  const threadInfo = new Map<string, ThreadInfo>()
-  for (const g of ordered) {
-    if (g.length < 2) continue
-    const names: string[] = []
-    for (let i = g.length - 1; i >= 0; i--) {
-      const from = g[i].from[0]
-      const name = from && myAddresses.has(from.address.toLowerCase()) ? '我' : displayName(from)
-      if (!names.includes(name)) names.push(name)
-    }
-    threadInfo.set(keyOf(g[0]), {
-      count: g.length,
-      unread: g.some((m) => !m.seen),
-      flagged: g.some((m) => m.flagged),
-      attachments: g.some((m) => m.hasAttachments),
-      answered: g.some((m) => m.answered),
-      names
-    })
-  }
-  const pinnedRows = new Set(ordered.filter(groupPinned).map((g) => keyOf(g[0])))
   // 读信页里的会话：从早到晚排
   const sentKeys = new Set(sentInThread.map(keyOf))
   const readerThread =

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Account, Address, CalendarInvite, InviteAnswer, MessageDetail, MessageSummary } from '../../../shared/types'
-import { aiMailOf, joinAddresses, avatarColor, avatarText, buildEmailDocument, displayName, formatSize, fullDate, shortDate, isImeComposing } from '../utils'
+import { aiMailOf, joinAddresses, avatarColor, avatarText, displayName, formatSize, fullDate, sanitizeEmailBody, shortDate, wrapEmailDocument, isImeComposing } from '../utils'
 import { canPreview } from './AttachmentViewer'
 import { Icon } from './Icon'
 import { api } from '../api'
@@ -285,6 +285,7 @@ export function Reader(props: Props) {
   const [allowRemote, setAllowRemote] = useState(props.autoLoadImages)
   const [reply, setReply] = useState('')
   const [sending, setSending] = useState(false)
+  const replySendingRef = useRef(false)
   const [replyError, setReplyError] = useState<string | null>(null)
   const replyRef = useRef<HTMLTextAreaElement>(null)
   const frameRef = useRef<HTMLIFrameElement>(null)
@@ -356,6 +357,10 @@ export function Reader(props: Props) {
     api
       .aiRun({ task: 'summarize', mail: aiMailOf(detail) })
       .then((text) => {
+        if (aiCache.current.size >= 60) {
+          const oldest = aiCache.current.keys().next().value
+          if (oldest !== undefined) aiCache.current.delete(oldest)
+        }
         aiCache.current.set(id, text)
         if (run === aiRun.current) setAiSum({ id, state: 'done', text })
       })
@@ -416,7 +421,12 @@ export function Reader(props: Props) {
 
   const darkCapable = useDark() && props.darkMail
   const dark = darkCapable && !paper
-  const srcDoc = useMemo(() => (detail ? buildEmailDocument(detail, allowRemote, dark) : ''), [detail, allowRemote, dark])
+  // 净化结果与深色样式解耦缓存：切换深色/原样时直接复用已净化的正文，不重复执行 DOMPurify
+  const sanitizedBody = useMemo(() => (detail ? sanitizeEmailBody(detail, allowRemote) : ''), [detail, allowRemote])
+  const srcDoc = useMemo(
+    () => (detail ? wrapEmailDocument(sanitizedBody, allowRemote, dark) : ''),
+    [detail, sanitizedBody, allowRemote, dark]
+  )
 
   if (!props.hasSelection) {
     return (
@@ -519,7 +529,8 @@ export function Reader(props: Props) {
 
   const sendReply = async (): Promise<void> => {
     const text = reply.trim()
-    if (!text || sending) return
+    if (!text || replySendingRef.current) return
+    replySendingRef.current = true
     setSending(true)
     setReplyError(null)
     try {
@@ -528,6 +539,7 @@ export function Reader(props: Props) {
     } catch (err) {
       setReplyError((err as Error).message)
     } finally {
+      replySendingRef.current = false
       setSending(false)
     }
   }

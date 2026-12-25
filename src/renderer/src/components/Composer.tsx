@@ -67,7 +67,7 @@ interface Props {
   /** 开了「撤销发送」时：把邮件交出去排队，过几秒才真正发出。成功后写信窗口会被关掉 */
   onQueue: (msg: OutgoingMessage, draftId: string) => Promise<void>
   /** 自动保存草稿（写在本机） */
-  onSaveDraft: (draft: LocalDraft) => void
+  onSaveDraft: (draft: LocalDraft) => void | Promise<void>
   /** 邮件发出或被放弃后，删掉对应的草稿 */
   onDiscardDraft: (id: string) => void
   /** savedDraft 为 true 表示关闭时内容已经存成草稿 */
@@ -102,7 +102,6 @@ export function Composer(props: Props) {
   const [attachments, setAttachments] = useState<ComposeAttachment[]>(init.attachments)
   const [sending, setSending] = useState(false)
   const sendingRef = useRef(false)
-  sendingRef.current = sending
   const [error, setError] = useState<string | null>(init.error ? `刚才没有发出去：${init.error}` : null)
   const [confirmNoSubject, setConfirmNoSubject] = useState(false)
   /** 选了定时发送但被「没有主题」提醒拦下时，记住选的时间 */
@@ -122,8 +121,8 @@ export function Composer(props: Props) {
   const aiRun = useRef(0)
   const toRef = useRef<HTMLInputElement>(null)
   const savedRange = useRef<Range | null>(null)
-  const dirty = useRef(false)
   const draftId = useRef(init.draftId || `d${Date.now()}`)
+  const lastDraftSave = useRef<Promise<void>>(Promise.resolve())
   // 打开时的内容和上一次存下来的内容，用来判断有没有改动
   const baseline = useRef('')
   const lastSaved = useRef('')
@@ -144,7 +143,7 @@ export function Composer(props: Props) {
     if (snap === lastSaved.current || (!force && snap === baseline.current && init.draftId)) return true
     const v = latest.current
     lastSaved.current = snap
-    v.props.onSaveDraft({
+    const ret = v.props.onSaveDraft({
       id: draftId.current,
       savedAt: Date.now(),
       mode: init.mode,
@@ -159,6 +158,7 @@ export function Composer(props: Props) {
       references: init.references,
       replyTo: init.replyTo
     })
+    lastDraftSave.current = Promise.resolve(ret).catch(() => undefined)
     return true
   }
 
@@ -270,7 +270,6 @@ export function Composer(props: Props) {
       while (holder.firstChild) ed.insertBefore(holder.firstChild, ref)
     }
     if (aiResult.subject && !subject.trim()) setSubject(aiResult.subject)
-    dirty.current = true
     setAiResult(null)
     ed.focus()
   }
@@ -278,7 +277,63 @@ export function Composer(props: Props) {
   const exec = (cmd: string, value?: string): void => {
     editorRef.current?.focus()
     document.execCommand(cmd, false, value)
-    dirty.current = true
+  }
+
+  /** 拦截粘贴：富文本经 sanitizeForQuote 剥离恶意样式与远程追踪图；截图/位图图片安全转为 data URL 插入（拒绝 SVG） */
+  const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>): void => {
+    const ed = editorRef.current
+    if (!ed) return
+    const rawHtml = e.clipboardData.getData('text/html')
+    const rawText = e.clipboardData.getData('text/plain')
+    const imgFile = Array.from(e.clipboardData.files || []).find((f) => /^image\/(png|jpeg|gif|webp|bmp)$/i.test(f.type))
+    const insertAtSelection = (html: string): void => {
+      const sel = window.getSelection()
+      const range =
+        sel && sel.rangeCount && ed.contains(sel.anchorNode)
+          ? sel.getRangeAt(0)
+          : (() => {
+              const r = document.createRange()
+              r.selectNodeContents(ed)
+              r.collapse(false)
+              return r
+            })()
+      if (!insertUndoable(ed, range, html)) {
+        range.deleteContents()
+        const holder = document.createElement('div')
+        holder.innerHTML = html
+        const frag = document.createDocumentFragment()
+        while (holder.firstChild) frag.appendChild(holder.firstChild)
+        range.insertNode(frag)
+      }
+    }
+    if (!rawHtml && !rawText && imgFile) {
+      e.preventDefault()
+      if (imgFile.size > 8 * 1024 * 1024) {
+        setError('粘贴的图片超过 8 MB，请改为添加附件发送')
+        return
+      }
+      const reader = new FileReader()
+      reader.onload = () => {
+        if (typeof reader.result === 'string' && /^data:image\/(png|jpeg|gif|webp|bmp);base64,/i.test(reader.result)) {
+          insertAtSelection(`<img src="${reader.result}" style="max-width:100%;height:auto">`)
+        }
+      }
+      reader.readAsDataURL(imgFile)
+      return
+    }
+    e.preventDefault()
+    let safeHtml = ''
+    if (rawHtml) {
+      safeHtml = sanitizeForQuote(rawHtml, false)
+    } else if (rawText) {
+      safeHtml = rawText
+        .replace(/\r\n/g, '\n')
+        .split('\n')
+        .map(escapeHtml)
+        .join('<br>')
+    }
+    if (!safeHtml) return
+    insertAtSelection(safeHtml)
   }
 
   const openLink = (): void => {
@@ -314,7 +369,6 @@ export function Composer(props: Props) {
       const files = await api.pickFiles()
       if (files.length) {
         setAttachments((a) => [...a, ...files])
-        dirty.current = true
       }
     } catch (err) {
       setError((err as Error).message)
@@ -333,7 +387,6 @@ export function Composer(props: Props) {
     }
     if (added.length) {
       setAttachments((a) => [...a, ...added])
-      dirty.current = true
     }
   }
 
@@ -368,7 +421,7 @@ export function Composer(props: Props) {
   }
 
   const send = async (): Promise<void> => {
-    if (sending) return
+    if (sendingRef.current) return
     // 刚才选的是定时发送，只是被「没有主题」的提醒拦了一下：这次继续按定时来，不能变成立刻发出
     if (pendingAt != null) {
       if (pendingAt > Date.now()) {
@@ -380,14 +433,17 @@ export function Composer(props: Props) {
     }
     const msg = buildMessage()
     if (!msg) return
+    sendingRef.current = true
     setSending(true)
     if (settings.undoSeconds > 0) {
-      // 先等几秒再真正发出，这期间可以撤销。草稿留着：撤销或者没发出去时从它接着改
+      // 先等几秒再真正发出，这期间可以撤销。先等草稿写入落地再入队，避免 updateData 返回旧快照覆盖 queued 状态
       try {
         saveDraft(true)
+        await lastDraftSave.current
         await props.onQueue(msg, draftId.current)
       } catch (err) {
         setError((err as Error).message)
+        sendingRef.current = false
         setSending(false)
       }
       return
@@ -399,24 +455,27 @@ export function Composer(props: Props) {
       onSent(account?.appendSent && !res.savedToSent ? '已发送，但没能存到「已发送」文件夹' : '已发送')
     } catch (err) {
       setError((err as Error).message)
+      sendingRef.current = false
       setSending(false)
     }
   }
 
   const schedule = async (sendAt: number): Promise<void> => {
-    if (sending) return
+    if (sendingRef.current) return
     const msg = buildMessage()
     if (!msg) {
       setPendingAt(sendAt)
       return
     }
     setPendingAt(null)
+    sendingRef.current = true
     setSending(true)
     try {
       await onSchedule(msg, sendAt)
       props.onDiscardDraft(draftId.current)
     } catch (err) {
       setError((err as Error).message)
+      sendingRef.current = false
       setSending(false)
     }
   }
@@ -447,7 +506,6 @@ export function Composer(props: Props) {
       ed.insertBefore(block, ed.firstChild)
     }
     if (!subject.trim() && t.subject) setSubject(t.subject)
-    dirty.current = true
     ed.focus()
   }
 
@@ -463,7 +521,7 @@ export function Composer(props: Props) {
 
   /** 关闭窗口：有内容就存成草稿，不会丢 */
   const tryClose = (): void => {
-    if (sending) return
+    if (sendingRef.current) return
     onClose(saveDraft())
   }
 
@@ -727,7 +785,7 @@ export function Composer(props: Props) {
           style={{ fontSize: settings.fontSize }}
           contentEditable
           suppressContentEditableWarning
-          onInput={() => (dirty.current = true)}
+          onPaste={handlePaste}
           aria-label="正文"
         />
 

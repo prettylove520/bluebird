@@ -51,7 +51,7 @@ export function updateData(patch: Partial<UserData>): UserData {
   return data
 }
 
-/** 删除账号时，把属于它的置顶、推迟和定时邮件一起清掉 */
+/** 删除账号时，把属于它的置顶、推迟、定时邮件、草稿和专属规则一起清掉 */
 export function forgetAccountData(accountId: string): UserData {
   const d = getData()
   const keep = <T>(map: Record<string, T>): Record<string, T> =>
@@ -60,7 +60,8 @@ export function forgetAccountData(accountId: string): UserData {
     pinned: keep(d.pinned),
     snoozed: keep(d.snoozed),
     scheduled: d.scheduled.filter((s) => s.message.accountId !== accountId),
-    drafts: d.drafts.filter((x) => x.accountId !== accountId)
+    drafts: d.drafts.filter((x) => x.accountId !== accountId),
+    rules: d.rules.filter((r) => r.accountId !== accountId)
   })
 }
 
@@ -72,9 +73,25 @@ export function forgetFolderData(accountId: string, folder: string): UserData {
   return updateData({ pinned: keep(d.pinned), snoozed: keep(d.snoozed) })
 }
 
-/** 从备份恢复时整体替换 */
+/** 从备份恢复时整体替换（按字段类型校验并过滤脏元素，返回独立副本避免共享 defaults 引用） */
 export function replaceData(next: Partial<UserData>): UserData {
-  data = { ...defaults, ...next }
+  const obj = <T>(v: unknown): Record<string, T> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? ({ ...(v as Record<string, T>) }) : {}
+  const arr = <T>(v: unknown, fb: T[]): T[] => (Array.isArray(v) ? ([...(v as T[])]) : [...fb])
+  const objArr = <T>(v: unknown): T[] => (Array.isArray(v) ? (v.filter((x) => !!x && typeof x === 'object') as T[]) : [])
+  data = {
+    pinned: obj(next.pinned),
+    snoozed: obj(next.snoozed),
+    priority: arr(next.priority, defaults.priority),
+    blocked: arr(next.blocked, defaults.blocked),
+    templates: objArr(next.templates),
+    quickReplies: arr(next.quickReplies, defaults.quickReplies),
+    scheduled: objArr(next.scheduled),
+    drafts: objArr(next.drafts),
+    accepted: arr(next.accepted, defaults.accepted),
+    rules: objArr(next.rules),
+    invites: obj(next.invites)
+  }
   persist()
   return data
 }

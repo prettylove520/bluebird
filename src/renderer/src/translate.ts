@@ -109,7 +109,8 @@ function rebuild(doc: Document, translated: string, run: Run): DocumentFragment 
       if (n.nodeType === Node.TEXT_NODE || n.nodeType === Node.CDATA_SECTION_NODE) into.appendChild(doc.createTextNode(n.nodeValue || ''))
       else if (n.nodeType === Node.ELEMENT_NODE) {
         const tag = (n as Element).tagName
-        const orig = run.marks.get(tag.slice(1))
+        const valid = /^[gx]\d+$/.test(tag)
+        const orig = valid ? run.marks.get(tag.slice(1)) : undefined
         if (!orig) {
           // 翻译服务自己加出来的标记：只留里面的文字
           build(n, into)
@@ -201,11 +202,15 @@ export async function translateMail(detail: MessageDetail, send: Send): Promise<
       run.nodes.forEach((n) => n.parentNode?.removeChild(n))
     })
   }
-  // head 里的样式要带上，不然版式就乱了
+  // head 里的样式要带上，不然版式就乱了；输出 HTML 供 Reader 经 sanitizeEmailHtml 二次净化后展示
   const styles = Array.from(doc.head.querySelectorAll('style'))
     .map((s) => s.outerHTML)
     .join('')
-  return { subject, html: styles + doc.body.innerHTML, text: doc.body.textContent || detail.text, from, partial }
+  const html = styles + doc.body.innerHTML
+  // 提取译后纯文本前剔除内嵌 style/script/noscript/template，避免 CSS/JS 源码渗入纯文本字段
+  const textClone = doc.body.cloneNode(true) as HTMLElement
+  textClone.querySelectorAll('style,script,noscript,template').forEach((el) => el.remove())
+  return { subject, html, text: textClone.textContent || detail.text, from, partial }
 }
 
 /**

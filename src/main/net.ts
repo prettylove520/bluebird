@@ -203,21 +203,23 @@ async function getSession(route: Route): Promise<Session> {
  */
 export async function httpFetch(
   url: string,
-  init: RequestInit & { useProxy?: boolean; timeoutMs?: number } = {}
+  init: RequestInit & { useProxy?: boolean; timeoutMs?: number; fallbackOnTimeout?: boolean } = {}
 ): Promise<Response> {
-  const { useProxy = false, timeoutMs = 20000, ...rest } = init
+  const { useProxy = false, timeoutMs = 20000, fallbackOnTimeout = true, ...rest } = init
   const routes: Route[] = proxyConfigured() ? (useProxy ? ['proxy', 'direct'] : ['direct', 'proxy']) : ['direct']
   let lastError: unknown
   for (let i = 0; i < routes.length; i++) {
     const last = i === routes.length - 1
     const ctrl = new AbortController()
-    // 后面还有备用的路时，这一条别等太久
-    const timer = setTimeout(() => ctrl.abort(), last ? timeoutMs : Math.min(timeoutMs, 10000))
+    // 允许超时回退的小请求（如 OAuth/探活）首路最多等 10 秒；AI/翻译等长耗时请求使用完整 timeoutMs 且超时不切换通道
+    const limit = last || !fallbackOnTimeout ? timeoutMs : Math.min(timeoutMs, 10000)
+    const timer = setTimeout(() => ctrl.abort(), limit)
     try {
       const ses = await getSession(routes[i])
       return await ses.fetch(url, { ...rest, signal: ctrl.signal })
     } catch (err) {
       lastError = err
+      if (!fallbackOnTimeout && ctrl.signal.aborted) throw err
     } finally {
       clearTimeout(timer)
     }

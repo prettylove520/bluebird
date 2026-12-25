@@ -43,11 +43,11 @@ import { addOAuthAccount, addPasswordAccount, listPresets, reauthAccount, remove
 import { detect } from './presets'
 import { cancelOAuth, getAccessToken } from './oauth'
 import { buildDiagnostics, redact } from './diagnostics'
-import { scheduleDraftSync } from './draftsync'
+import { resetDraftSyncCache, scheduleDraftSync } from './draftsync'
 import { cleanAi, dataDir, defaultSettingsCopy, getAccount, getAccounts, getPublicSettings, getSettings, getTranslateKey, saveSettings, setAiKey, setTranslateKey } from './store'
 import { translateTexts, translateUsage } from './translate'
 import { detectProxy, httpFetch, testProxy, proxyAlive } from './net'
-import { isKnownSender, listContacts, removeContact, searchContacts } from './contacts'
+import { flushContacts, isKnownSender, listContacts, removeContact, searchContacts } from './contacts'
 import { aiInfo, listModels, runAi, testAi, verifyKey } from './ai'
 import { aiHost } from '../shared/ai'
 import type { AiRequest } from '../shared/ai'
@@ -435,11 +435,23 @@ function watch(account: Account): void {
       console.warn(`[新邮件] ${account.email} 收到 ${incoming.length} 封`)
       let mails = incoming
       let gone = new Set<number>()
-      // 先按邮件规则处理（最多等 8 秒，服务器慢的话不耽误提醒和刷新列表）
+      // 先按邮件规则处理（最多等 8 秒，超时主动中止后续规则动作，避免超时放进列表后后台又把邮件移走）
+      const rulesCtrl = new AbortController()
+      let rulesTimer: ReturnType<typeof setTimeout> | undefined
       try {
         const done = await Promise.race([
-          applyRules(account, 'INBOX', incoming.map((m) => ({ uid: m.uid, from: `${m.fromName} ${m.address}`.trim().toLowerCase(), to: m.to, subject: m.subject }))),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000))
+          applyRules(
+            account,
+            'INBOX',
+            incoming.map((m) => ({ uid: m.uid, from: `${m.fromName} ${m.address}`.trim().toLowerCase(), to: m.to, subject: m.subject })),
+            rulesCtrl.signal
+          ),
+          new Promise<null>((resolve) => {
+            rulesTimer = setTimeout(() => {
+              rulesCtrl.abort()
+              resolve(null)
+            }, 8000)
+          })
         ])
         // 已读的、规则要求不弹通知的、已经被移走的邮件不再提醒
         if (done) {
@@ -448,6 +460,8 @@ function watch(account: Account): void {
         }
       } catch (err) {
         console.warn(`[规则 ${account.email}] 执行失败：`, (err as Error).message)
+      } finally {
+        if (rulesTimer) clearTimeout(rulesTimer)
       }
       const n = getSettings().notify
       // 屏蔽的发件人不提醒；开启「只通知真人来信」后，通知和订阅类邮件也不提醒（重要发件人除外）
@@ -1090,6 +1104,7 @@ function registerIpc(): void {
 
   handle('schedule:add', (message: OutgoingMessage, sendAt: number) => {
     need(message.accountId)
+    if (typeof sendAt !== 'number' || !Number.isFinite(sendAt) || sendAt <= 0) throw new Error('定时发送的时间无效')
     if (!message.to.trim() && !message.cc.trim() && !message.bcc.trim()) throw new Error('请至少填写一个收件人')
     assertAttachmentsAuthorized(message.attachments)
     return updateData({ scheduled: [...getData().scheduled, { id: randomUUID(), sendAt, message }] })
@@ -1705,17 +1720,17 @@ function registerIpc(): void {
       properties: ['openDirectory', 'createDirectory']
     })
     if (res.canceled || !res.filePaths[0]) return null
-    allowPath(res.filePaths[0])
+    allowPath(res.filePaths[0], 'dir')
     return res.filePaths[0]
   })
   handle('backup:enable', (folder: string, password?: string) => enableBackup(folder, password || undefined))
   handle('backup:disable', () => disableBackup())
-  handle('backup:now', () => {
-    writeBackup(true)
+  handle('backup:now', async () => {
+    await writeBackup(true)
     return backupInfo()
   })
   handle('backup:pickFile', async () => {
-    const cfg = backupInfo()
+    const cfg = await backupInfo()
     const res = await dialog.showOpenDialog(win!, {
       title: '选择 Bluebird Mail 的备份文件',
       defaultPath: cfg.folder ? join(cfg.folder, BACKUP_FILE) : undefined,
@@ -1723,15 +1738,16 @@ function registerIpc(): void {
       filters: [{ name: 'Bluebird 备份', extensions: ['bbk'] }]
     })
     if (res.canceled || !res.filePaths[0]) return null
-    allowPath(res.filePaths[0])
+    allowPath(res.filePaths[0], 'file')
     return backupMeta(res.filePaths[0])
   })
-  handle('backup:restore', (file: string, password: string) => {
+  handle('backup:restore', async (file: string, password: string) => {
     const before = getAccounts().map((a) => a.id)
     // 账号换了一批之后：连接、缓存和界面都按现在磁盘上的账号重新来一遍
     const resync = (): void => {
       clearInflightGet()
       dropAllWarm()
+      resetDraftSyncCache()
       stopAll()
       for (const id of before) {
         forgetWatcherState(id)
@@ -1752,7 +1768,7 @@ function registerIpc(): void {
       }, 600)
     }
     try {
-      const result = restoreBackup(file, password)
+      const result = await restoreBackup(file, password)
       resync()
       return result
     } catch (err) {
@@ -2119,8 +2135,9 @@ app.on('before-quit', (e) => {
       // 若外部程序仍占着文件，留待下次启动时兜底清理
     }
   }
-  // 还没来得及写盘的待标已读队列与自动备份，退出前补上
+  // 还没来得及写盘的待标已读队列、联系人与自动备份，退出前补上
   flushPendingSeen()
+  flushContacts()
   flushBackup()
   dropAllWarm()
   stopAll()

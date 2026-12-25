@@ -141,7 +141,7 @@ function endpoint(ai: AiSettings): string {
 /** 国外的服务国内多半要代理：先走代理，不通再直连；国内的反过来 */
 const FOREIGN = /(^|\.)(anthropic\.com|openai\.com|openrouter\.ai|groq\.com|x\.ai|mistral\.ai|googleapis\.com|together\.xyz|fireworks\.ai)$/i
 
-/** 接口地址能不能用（密钥会发到这个地址，所以必须是加密连接，本机的除外） */
+/** 接口地址能不能用（密钥会发到这个地址，所以必须是加密连接，本机的除外；同时拦截带凭证/查询串与云元数据地址） */
 function checkBase(ai: AiSettings): URL {
   if (!ai.baseUrl) throw new Error('还没有填接口地址。请到「设置 → AI」里选一个服务商，或者填上地址')
   let url: URL
@@ -150,8 +150,17 @@ function checkBase(ai: AiSettings): URL {
   } catch {
     throw new Error('接口地址写得不对，应该像 https://api.deepseek.com/v1 这样')
   }
-  const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(url.hostname)
-  if (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) throw new Error('接口地址必须以 https:// 开头（本机自己跑的模型可以用 http://localhost）')
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error('接口地址不能包含用户名、密码或查询参数，请只填写基础接口地址')
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (host === '169.254.169.254' || host.startsWith('169.254.') || host === 'metadata.google.internal') {
+    throw new Error('接口地址指向受保护的系统元数据地址，已拒绝访问')
+  }
+  const local = /^(localhost|127\.0\.0\.1|::1)$/.test(host)
+  if (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) {
+    throw new Error('接口地址必须以 https:// 开头（本机自己跑的模型可以用 http://localhost）')
+  }
   return url
 }
 
@@ -224,11 +233,12 @@ async function chat(ai: AiSettings, key: string, system: string, user: string, m
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      // 不跟着跳转，免得密钥被带到别处
+      // 不跟着跳转，免得密钥被带到别处；超时不切换通道，避免 10 秒误杀长推理或把国内请求切去代理
       redirect: 'error',
       credentials: 'omit',
       useProxy: FOREIGN.test(url.hostname),
-      timeoutMs: 90000
+      timeoutMs: 90000,
+      fallbackOnTimeout: false
     })
   } catch (err) {
     const aborted = (err as Error).name === 'AbortError'

@@ -74,7 +74,12 @@ export interface RuleOutcome {
 }
 
 /** 对一批邮件执行规则。某条规则失败（比如目标文件夹没了）不影响其余的 */
-export async function applyRules(account: Account, folder: string, targets: RuleTarget[]): Promise<RuleOutcome> {
+export async function applyRules(
+  account: Account,
+  folder: string,
+  targets: RuleTarget[],
+  signal?: AbortSignal
+): Promise<RuleOutcome> {
   const outcome: RuleOutcome = { gone: new Set(), quiet: new Set(), handled: 0 }
   const rules = (getData().rules || []).filter((r) => usable(r) && (!r.accountId || r.accountId === account.id))
   if (!rules.length || !targets.length) return outcome
@@ -85,19 +90,20 @@ export async function applyRules(account: Account, folder: string, targets: Rule
   const moves = new Map<string, number[]>()
   const archive: number[] = []
   const trash: number[] = []
-  const handled = new Set<number>()
+  const silentOnly = new Set<number>()
   for (const t of targets) {
     for (const rule of rules) {
       if (!ruleMatches(rule, t)) continue
-      handled.add(t.uid)
       let left = false
       for (const a of rule.actions) {
         if (a.type === 'markRead') {
           seen.push(t.uid)
+        } else if (a.type === 'silent') {
           outcome.quiet.add(t.uid)
-        } else if (a.type === 'silent') outcome.quiet.add(t.uid)
-        else if (a.type === 'star') star.push(t.uid)
-        else if (a.type === 'move' && a.target && !left) {
+          silentOnly.add(t.uid)
+        } else if (a.type === 'star') star.push(t.uid)
+        else if (a.type === 'move' && a.target && a.target !== folder && !left) {
+          // 目标等于当前文件夹时不产生实际移动，避免误加入 gone/quiet 导致新邮件隐身
           moves.set(a.target, [...(moves.get(a.target) || []), t.uid])
           left = true
         } else if (a.type === 'archive' && !left) {
@@ -108,42 +114,86 @@ export async function applyRules(account: Account, folder: string, targets: Rule
           left = true
         }
       }
-      // 邮件已经被移走，后面的规则不用再看了
-      if (left) {
-        outcome.gone.add(t.uid)
-        break
+      // 邮件已经被规划移走，后面的规则不用再看了
+      if (left) break
+    }
+  }
+
+  const succeeded = new Set<number>(silentOnly)
+  const run = async (
+    what: string,
+    fn: (batch: number[]) => Promise<unknown>,
+    uids: number[],
+    onOk?: (u: number) => void
+  ): Promise<void> => {
+    const uniq = [...new Set(uids)]
+    if (!uniq.length || signal?.aborted) return
+    try {
+      await fn(uniq)
+      for (const u of uniq) {
+        succeeded.add(u)
+        onOk?.(u)
+      }
+      return
+    } catch (err) {
+      if (uniq.length === 1 || (err as { folderLevel?: boolean }).folderLevel) {
+        console.warn(`[规则 ${account.email}] ${what}失败：`, (err as Error).message)
+        return
+      }
+      console.warn(`[规则 ${account.email}] 批量${what}失败，降级逐封尝试：`, (err as Error).message)
+    }
+    // 批处理失败时降级逐封执行，防止单封已被其他端移走的 UID 阻断整批规则
+    for (const u of uniq) {
+      if (signal?.aborted) return
+      try {
+        await fn([u])
+        succeeded.add(u)
+        onOk?.(u)
+      } catch (err) {
+        console.warn(`[规则 ${account.email}] UID ${u} ${what}失败：`, (err as Error).message)
       }
     }
   }
 
-  const run = async (what: string, fn: () => Promise<unknown>, uids: number[]): Promise<void> => {
-    if (!uids.length) return
-    try {
-      await fn()
-    } catch (err) {
-      console.warn(`[规则 ${account.email}] ${what}失败：`, (err as Error).message)
-      // 没做成的，邮件还在收件箱里
-      for (const u of uids) outcome.gone.delete(u)
-    }
-  }
   // 先做标记，再做移动（移走以后原来的编号就不在这个文件夹里了）
-  await run('标为已读', () => setFlag(account, folder, seen, 'seen', true), seen)
-  await run('加星标', () => setFlag(account, folder, star, 'flagged', true), star)
-  for (const [target, uids] of moves) await run('移动', () => moveMessage(account, folder, uids, target), uids)
-  await run('归档', async () => {
-    const ok = await archiveMessage(account, folder, archive)
-    if (!ok) throw new Error('这个邮箱没有归档文件夹')
-  }, archive)
+  await run('标为已读', (b) => setFlag(account, folder, b, 'seen', true), seen, (u) => outcome.quiet.add(u))
+  await run('加星标', (b) => setFlag(account, folder, b, 'flagged', true), star)
+  for (const [target, uids] of moves) {
+    await run('移动', (b) => moveMessage(account, folder, b, target), uids, (u) => {
+      outcome.gone.add(u)
+      outcome.quiet.add(u)
+    })
+  }
+  await run(
+    '归档',
+    async (b) => {
+      const ok = await archiveMessage(account, folder, b)
+      if (!ok) throw Object.assign(new Error('这个邮箱没有归档文件夹'), { folderLevel: true })
+    },
+    archive,
+    (u) => {
+      outcome.gone.add(u)
+      outcome.quiet.add(u)
+    }
+  )
   // 规则只把邮件移到「已删除」，绝不彻底删除：找不到「已删除」文件夹时（deleteMessage 会直接彻底删）宁可不删
-  await run('删除', async () => {
-    const bin = await findSpecialPath(account, 'trash')
-    if (!bin || bin === folder) throw new Error('这个邮箱没找到「已删除」文件夹，为了不误删，规则没有删除邮件')
-    await deleteMessage(account, folder, trash)
-  }, trash)
+  await run(
+    '删除',
+    async (b) => {
+      const bin = await findSpecialPath(account, 'trash')
+      if (!bin || bin === folder) {
+        throw Object.assign(new Error('这个邮箱没找到「已删除」文件夹，为了不误删，规则没有删除邮件'), { folderLevel: true })
+      }
+      await deleteMessage(account, folder, b)
+    },
+    trash,
+    (u) => {
+      outcome.gone.add(u)
+      outcome.quiet.add(u)
+    }
+  )
 
-  // 被移走的邮件不用再提醒；没移成功的还在收件箱里，照常提醒
-  for (const u of outcome.gone) outcome.quiet.add(u)
-  outcome.handled = handled.size
+  outcome.handled = succeeded.size
   if (outcome.handled) console.warn(`[规则 ${account.email}] 处理了 ${outcome.handled} 封新邮件`)
   return outcome
 }

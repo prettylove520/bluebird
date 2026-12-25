@@ -26,7 +26,10 @@ async function call(path: string, key: string, body?: unknown): Promise<unknown>
       method: body ? 'POST' : 'GET',
       headers: { Authorization: `DeepL-Auth-Key ${key}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
-      timeoutMs: 30000
+      redirect: 'error',
+      credentials: 'omit',
+      timeoutMs: 30000,
+      fallbackOnTimeout: false
     })
   } catch (err) {
     const aborted = (err as Error).name === 'AbortError'
@@ -37,7 +40,11 @@ async function call(path: string, key: string, body?: unknown): Promise<unknown>
     )
   }
   if (!res.ok) throw fail(res.status)
-  return res.json()
+  try {
+    return await res.json()
+  } catch {
+    throw new Error('翻译服务返回了无法识别的内容，请检查网络或代理设置后重试')
+  }
 }
 
 function needKey(): string {

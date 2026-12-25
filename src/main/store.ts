@@ -283,7 +283,40 @@ export function removeAccount(id: string): void {
 // ---------- 加密存储 ----------
 
 function loadSecrets(): Record<string, string> {
-  if (!secrets) secrets = readJson<Record<string, string>>('secrets.json', {})
+  if (!secrets) {
+    secrets = readJson<Record<string, string>>('secrets.json', {})
+    // 自动迁移历史 b64: 明文凭据到系统加密 enc:，并将旧版单把 __ai__ 一次性绑定至当前配置主机名，避免日后换服务商错配
+    let migrated = false
+    if (safeStorage.isEncryptionAvailable()) {
+      for (const [k, v] of Object.entries(secrets)) {
+        if (typeof v === 'string' && v.startsWith('b64:')) {
+          try {
+            const plain = Buffer.from(v.slice(4), 'base64').toString('utf8')
+            secrets[k] = encrypt(plain)
+            migrated = true
+          } catch {
+            // 保留原值避免误丢
+          }
+        }
+      }
+    }
+    if (AI_KEY_ID in secrets) {
+      const host = savedAiHost()
+      if (host) {
+        if (!(aiKeyId(host) in secrets)) secrets[aiKeyId(host)] = secrets[AI_KEY_ID]
+        delete secrets[AI_KEY_ID]
+        migrated = true
+      }
+    }
+    if (migrated) {
+      try {
+        writeJson('secrets.json', secrets)
+        dropSecretsBackup()
+      } catch {
+        // 下次启动重试
+      }
+    }
+  }
   return secrets
 }
 
@@ -390,20 +423,25 @@ export function getTranslateKey(): string | undefined {
 /** 传空字符串就是删掉密钥 */
 export function setTranslateKey(key: string): void {
   const s = loadSecrets()
-  if (key) s[TRANSLATE_KEY_ID] = encrypt(key)
-  else delete s[TRANSLATE_KEY_ID]
-  writeJson('secrets.json', s)
+  if (key) {
+    s[TRANSLATE_KEY_ID] = encrypt(key)
+    writeJson('secrets.json', s)
+  } else {
+    delete s[TRANSLATE_KEY_ID]
+    writeJson('secrets.json', s)
+    dropSecretsBackup()
+  }
 }
 
 // AI 密钥按「接口地址的主机名」分开保存：每个服务商各填各的，换服务商不用重填，
-// 也不会把填给 A 的密钥发到 B。早期版本只有一把密钥（__ai__），算在当时设置里的那个主机名下。
+// 也不会把填给 A 的密钥发到 B。早期版本只有一把密钥（__ai__），已在加载时一次性迁移至原主机名。
 const AI_KEY_ID = '__ai__'
 const aiKeyId = (host: string): string => `${AI_KEY_ID}:${host}`
 
 export function getAiKey(host: string): string | undefined {
   if (!host) return undefined
   const all = loadSecrets()
-  const v = all[aiKeyId(host)] ?? (host === savedAiHost() ? all[AI_KEY_ID] : undefined)
+  const v = all[aiKeyId(host)]
   if (!v) return undefined
   try {
     return decrypt(v) || undefined
@@ -414,7 +452,9 @@ export function getAiKey(host: string): string | undefined {
 
 function savedAiHost(): string {
   try {
-    return new URL(getSettings().ai.baseUrl).host.toLowerCase()
+    const u = new URL(getSettings().ai.baseUrl)
+    const host = u.host.toLowerCase()
+    return u.protocol === 'http:' ? `http://${host}` : host
   } catch {
     return ''
   }
@@ -423,12 +463,15 @@ function savedAiHost(): string {
 export function setAiKey(host: string, key: string): void {
   if (!host) return
   const s = loadSecrets()
-  if (key) s[aiKeyId(host)] = encrypt(key)
-  else {
+  if (key) {
+    s[aiKeyId(host)] = encrypt(key)
+    writeJson('secrets.json', s)
+  } else {
     delete s[aiKeyId(host)]
     if (host === savedAiHost()) delete s[AI_KEY_ID]
+    writeJson('secrets.json', s)
+    dropSecretsBackup()
   }
-  writeJson('secrets.json', s)
 }
 
 export function setBackupKey(k: { key: string; salt: string }): void {
@@ -485,7 +528,20 @@ export function exportStore(): { settings: Settings; accounts: Account[]; secret
 export function importStore(data: { settings: Settings; accounts: Account[]; secrets: Record<string, Secret>; keys?: ExtraKeys }): void {
   const c = load()
   c.settings = mergeSettings(data.settings)
-  c.accounts = data.accounts.filter((a) => a && typeof a.id === 'string' && typeof a.email === 'string')
+  c.accounts = data.accounts.filter(
+    (a) =>
+      a &&
+      typeof a.id === 'string' &&
+      a.id.trim().length > 0 &&
+      typeof a.email === 'string' &&
+      a.email.includes('@') &&
+      !!a.imap &&
+      typeof a.imap.host === 'string' &&
+      !!a.smtp &&
+      typeof a.smtp.host === 'string' &&
+      !!a.auth &&
+      (a.auth.type === 'password' || a.auth.type === 'oauth2')
+  )
   save()
   const keep = loadSecrets()[BACKUP_KEY_ID]
   // 翻译、AI 与 Google OAuth 密钥：备份里有就用备份里的，没有就把这台电脑上填的原样留着

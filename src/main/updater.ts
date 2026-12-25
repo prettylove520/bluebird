@@ -63,6 +63,8 @@ async function applyProxy(other = false): Promise<boolean> {
 const NET_ERROR = /ENOTFOUND|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ERR_CONNECTION|ERR_TIMED_OUT|ERR_NAME_NOT_RESOLVED|ERR_PROXY|ERR_TUNNEL|ERR_INTERNET|ERR_SSL|net::/i
 /** 第一条路正在试、失败了还会换路再试：这期间的报错先不显示给用户 */
 let firstTry = false
+let checkPromise: Promise<UpdateStatus> | null = null
+let downloading = false
 
 /**
  * 检查有没有新版本，有就在后台下载。manual：用户自己点的「检查更新」（关了自动更新也照样查）
@@ -70,49 +72,72 @@ let firstTry = false
 export async function checkForUpdate(manual = false): Promise<UpdateStatus> {
   if (!app.isPackaged) return status
   if (!manual && getSettings().general.autoUpdate === false) return status
-  // 正在下载时不打断；其余情况（包括已经提示过、没更新的旧版本）都照常查，这样发了更新的版本就直接提示最新的
-  if (checking || status.state === 'downloading') return status
+  // 正在下载时不打断；正在检查时复用当前检查
+  if (downloading || status.state === 'downloading') return status
+  if (checking && checkPromise) return checkPromise
   // 已经有「可下载 / 已下载」的版本时静默查：界面不闪、查不到也不报错，只在发现更新的版本时才换成它
   const quiet = status.state === 'available' || status.state === 'ready'
   checking = true
   lastCheck = Date.now()
   checkQuiet = quiet
   if (!quiet) set({ state: 'checking' })
+  const job = (async (): Promise<UpdateStatus> => {
+    try {
+      await applyProxy()
+      firstTry = true
+      try {
+        await autoUpdater.checkForUpdates()
+      } catch (err) {
+        firstTry = false
+        // 走代理连 GitHub 经常在握手时断掉：换一条路（跟随系统，开着虚拟网卡时也能出去）马上再试一次
+        if (!NET_ERROR.test(String((err as Error)?.message || err)) || !(await applyProxy(true))) throw err
+        console.warn('[更新] 走代理没连上，换成跟随系统再试一次')
+        await autoUpdater.checkForUpdates()
+      }
+    } catch (err) {
+      console.warn('[更新] 检查失败：' + String((err as Error)?.message || err).split('\n')[0])
+      if (!quiet) set({ state: 'error', error: friendly(err), checkedAt: Date.now() })
+    } finally {
+      firstTry = false
+      checking = false
+      checkQuiet = false
+      checkPromise = null
+    }
+    return status
+  })()
+  checkPromise = job
+  return job
+}
+
+/** 用户点了「下载更新」：与检查互斥，支持下载失败后直接重试并复用代理回退 */
+export async function downloadUpdate(): Promise<UpdateStatus> {
+  console.warn('[更新] 收到下载请求，当前状态：' + status.state)
+  if (downloading) return status
+  if (checking && checkPromise) await checkPromise.catch(() => undefined)
+  if (downloading) return status
+  const canRetry = status.state === 'available' || (status.state === 'error' && !!status.version)
+  if (!canRetry) return status
+  const ver = status.version
+  downloading = true
+  set({ state: 'downloading', version: ver, percent: 0 })
   try {
     await applyProxy()
     firstTry = true
     try {
-      await autoUpdater.checkForUpdates()
+      await autoUpdater.downloadUpdate()
     } catch (err) {
       firstTry = false
-      // 走代理连 GitHub 经常在握手时断掉：换一条路（跟随系统，开着虚拟网卡时也能出去）马上再试一次
       if (!NET_ERROR.test(String((err as Error)?.message || err)) || !(await applyProxy(true))) throw err
-      console.warn('[更新] 走代理没连上，换成跟随系统再试一次')
-      await autoUpdater.checkForUpdates()
+      console.warn('[更新] 下载走代理失败，换成跟随系统再试一次')
+      await autoUpdater.downloadUpdate()
     }
-  } catch (err) {
-    console.warn('[更新] 检查失败：' + String((err as Error)?.message || err).split('\n')[0])
-    if (!quiet) set({ state: 'error', error: friendly(err), checkedAt: Date.now() })
-  } finally {
-    firstTry = false
-    checking = false
-    checkQuiet = false
-  }
-  return status
-}
-
-/** 用户点了「下载更新」：开始下载，下载好了会变成 ready，由用户决定要不要马上重启安装 */
-export async function downloadUpdate(): Promise<UpdateStatus> {
-  console.warn('[更新] 收到下载请求，当前状态：' + status.state)
-  if (status.state !== 'available') return status
-  set({ state: 'downloading', version: status.version, percent: 0 })
-  try {
-    await applyProxy()
-    await autoUpdater.downloadUpdate()
   } catch (err) {
     console.warn('[更新] 下载失败：' + String((err as Error)?.message || err).split('\n')[0])
     // 下载途中 error 事件可能已经把状态改成出错了，没改的话这里补上
-    if ((status as UpdateStatus).state === 'downloading') set({ state: 'error', error: friendly(err), version: status.version, checkedAt: Date.now() })
+    if ((status as UpdateStatus).state === 'downloading') set({ state: 'error', error: friendly(err), version: ver, checkedAt: Date.now() })
+  } finally {
+    firstTry = false
+    downloading = false
   }
   return status
 }
@@ -166,6 +191,6 @@ export function initUpdater(onStatus: (s: UpdateStatus) => void): void {
     if (status.state !== 'ready') set({ state: 'error', error: friendly(err), version: status.version, checkedAt: Date.now() })
   })
   // 打开程序 10 秒后查一次，之后每 15 分钟查一次（只是读一个很小的版本说明文件）；切回窗口时离上次超过 10 分钟也会查
-  setTimeout(() => void checkForUpdate(), 10000)
-  setInterval(() => void checkForUpdate(), 15 * 60 * 1000)
+  setTimeout(() => void checkForUpdate(), 10000).unref?.()
+  setInterval(() => void checkForUpdate(), 15 * 60 * 1000).unref?.()
 }

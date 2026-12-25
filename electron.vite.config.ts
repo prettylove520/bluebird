@@ -21,6 +21,8 @@ function cspPlugin(): Plugin {
       const connect = isDev ? "'self' ws: http://localhost:*" : "'self'"
       const csp = [
         "default-src 'self'",
+        "base-uri 'none'",
+        "form-action 'none'",
         `script-src ${script}`,
         // 邮件正文的 iframe 会继承这里的限制，所以要放行网络样式表和字体；
         // 正文自己还有一层更严的策略，用户没点「显示图片」之前这些照样加载不了
@@ -28,7 +30,7 @@ function cspPlugin(): Plugin {
         "img-src 'self' data: blob: https: http:",
         "font-src 'self' data: https: http:",
         `connect-src ${connect}`,
-        "frame-src 'self' about: data:",
+        "frame-src 'self' about:",
         "object-src 'none'"
       ].join('; ')
       return html.replace('%CSP%', csp)

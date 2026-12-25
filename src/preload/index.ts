@@ -124,6 +124,9 @@ window.addEventListener(
   'drop',
   (e) => {
     if (!e.isTrusted || !e.dataTransfer?.files?.length) return
+    // 仅在写信窗口等实际接收附件的容器内拖放时才向主进程授予本地路径白名单
+    const target = e.target instanceof Element ? e.target : null
+    if (!target?.closest('.composer')) return
     const paths: string[] = []
     for (const f of Array.from(e.dataTransfer.files)) {
       const p = webUtils.getPathForFile(f)
